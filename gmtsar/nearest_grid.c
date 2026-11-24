@@ -23,7 +23,11 @@ int main(int argc, char **argv) {
 	if ((API = GMT_Create_Session(argv[0], 0U, 0U, NULL)) == NULL)
 		return EXIT_FAILURE;
 	create_grid(API, argv[1], argv[2], radius);
-	return (1);
+	/* was `return (1);`: a nonzero exit status on success, which made every caller that
+	   checks the status (gmtsar_lib.run) report a failure.  create_grid() calls die()
+	   (exit 1) itself on real read/write errors. */
+	GMT_Destroy_Session(API);
+	return (EXIT_SUCCESS);
 }
 
 int find_nearest(int i, int j, int *r2, int *is, int *js, int *xs, int *ys) {
@@ -241,7 +245,7 @@ int create_grid(void *API, char *file, char *output, int radius) {
 	if ((T = GMT_Read_Data(API, GMT_IS_GRID, GMT_IS_FILE, GMT_IS_SURFACE, GMT_GRID_HEADER_ONLY, NULL, file, NULL)) == NULL)
 		die("cannot open grdfile", file);
 	if (GMT_Read_Data(API, GMT_IS_GRID, GMT_IS_FILE, GMT_IS_SURFACE, GMT_GRID_DATA_ONLY, NULL, file, T) == NULL)
-		return EXIT_FAILURE;
+		die("cannot read grid data", file);   /* was `return EXIT_FAILURE`, ignored by main() */
 
 	nx = T->header->n_columns;
 	ny = T->header->n_rows;

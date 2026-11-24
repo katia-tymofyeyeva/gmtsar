@@ -25,6 +25,27 @@ from gmtsar_lib import *
 from grdsample_wrapper import grdsample as _grdsample_inproc
 from xyz2grd_wrapper import xyz2grd_file as _xyz2grd_file
 
+
+def _nearest_fill(src, dst, radius):
+    """Fill NaN holes with nearest_grid (C), judged by its OUTPUT, not its exit code.
+
+    Real report 2026-11-24 (NISAR run): every interferogram printed
+    "WARN: command exited 1: nearest_grid phase_tmp.grd tmp.grd 300". Root cause:
+    nearest_grid.c's main() ends with `return (1);` unconditionally (upstream code),
+    so it exits 1 even when it worked; run() only warns on a nonzero exit, so the
+    warning was spurious -- but a REAL failure looked identical and then `mv tmp.grd`
+    silently failed, leaving the unfilled phase for snaphu.  Now: remove any stale
+    output first, run it, and stop if no output was written (main() is also fixed to
+    return 0, which takes effect after a rebuild)."""
+    if os.path.exists(dst):
+        os.remove(dst)
+    cmd = ["nearest_grid", src, dst, str(radius)]
+    print(" ".join(cmd), flush=True)
+    rc = subprocess.run(cmd).returncode
+    if not (os.path.isfile(dst) and os.path.getsize(dst) > 0):
+        sys.exit(f"snaphu: nearest_grid wrote no {dst} (exit {rc}); the hole filling "
+                 f"(near_interp = 1) failed -- see its messages above")
+
 # Mira (2026-05-22): in-process gmt grdcut wrapper (utils/grdcut_wrapper.py).
 # Default ON per Rule 10 carve-out (byte-id to gmt C + 3.3× faster file→file).
 # Set GMTSAR_GRDCUT_PY=0 to fall back to the gmt subprocess for A/B parity
@@ -228,7 +249,7 @@ def _snaphu_run(interp, threshold, defomax, region):
                          'phase_tmp.grd', ctx='snaphu_unwrap:MUL_phase_tmp')
         else:
             run('gmt grdmath mask2_patch.grd phase_patch.grd MUL = phase_tmp.grd')
-        run('nearest_grid phase_tmp.grd tmp.grd 300')
+        _nearest_fill('phase_tmp.grd', 'tmp.grd', 300)
         file_shuttle('tmp.grd', 'phase_tmp.grd', 'mv')
         run('gmt grd2xyz phase_tmp.grd -ZTLf -do0 > phase.in')
 
@@ -428,7 +449,7 @@ def snaphu():
                          'phase_tmp.grd', ctx='snaphu:MUL_phase_tmp')
         else:
             run('gmt grdmath mask2_patch.grd phase_patch.grd MUL = phase_tmp.grd')
-        run('nearest_grid phase_tmp.grd tmp.grd 300')
+        _nearest_fill('phase_tmp.grd', 'tmp.grd', 300)
         file_shuttle('tmp.grd', 'phase_tmp.grd', 'mv')
         run('gmt grd2xyz phase_tmp.grd -ZTLf -do0 > phase.in')
     
