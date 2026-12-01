@@ -50,11 +50,21 @@ Options:
   --pins FILE           framing pins instead of the automatic ones
   --pin-margin DEG      automatic pins: inset from the common coverage (default 0.05)
   --orbit-dir DIR       pre-downloaded .EOF files to use (linked into reframed/)
+  --no-orbit-download   do not download orbits before framing (organize_files_tops_linux.csh
+                        still tries its own download)
   --dem FILE | --region W/E/S/N   DEM instead of make_dem over the footprints
   --dem-pad DEG         DEM margin around the footprints (default 0.2)
   --jobs N              interferograms in parallel (intf_tops_parallel.csh, needs GNU parallel)
   --set KEY=VALUE       config value (repeatable)
   --stop-after STAGE    stop after setup|frame|preproc|pairs|intf|merge
+
+Orbits: before framing, the script downloads for every product the precise orbit (POEORB),
+else the restituted one (RESORB), from step.esa.int into reframed/, choosing the latest file
+whose validity covers the acquisition.  organize_files_tops_linux.csh then finds them; its
+own csh downloader fails when a month lists two POEORB files for a day.
+
+Startup check: the compiled programs are run once; if one cannot load a shared library
+(e.g. libgmt.so.6), the env it was built against is not active -- `conda activate gmtsar`.
 
 Each stage is skipped if its outputs exist, so rerunning resumes; each is checked by its
 outputs (the csh scripts do not stop on errors).  Following the run:
@@ -270,6 +280,107 @@ def pick_orbit(eofs, sat, t0, t1):
     return best[1] if best else None
 
 
+ORBIT_URL = "https://step.esa.int/auxdata/orbits/Sentinel-1"
+_HREF_RE = re.compile(r'href="(S1[A-D]_OPER_AUX_(?:POEORB|RESORB)_OPOD_\d{8}T\d{6}_V\d{8}T\d{6}_\d{8}T\d{6}\.EOF(?:\.zip)?)"')
+
+
+def listing_names(html):
+    """Orbit file names linked from a step.esa.int directory listing (unique, in order)."""
+    seen = []
+    for n in _HREF_RE.findall(html):
+        if n not in seen:
+            seen.append(n)
+    return seen
+
+
+def choose_orbit_name(names, sat, t0, t1):
+    """Among listing names, the orbit covering [t0, t1]: POEORB before RESORB, then the
+    latest production time.  (The csh downloader breaks when a month lists two POEORB
+    files for the same day: its `if` gets two words -> "if: Expression Syntax".)"""
+    cands = []
+    for n in names:
+        m = EOF_RE.search(n[:-4] if n.endswith(".zip") else n)
+        if not m or m.group(1) != sat:
+            continue
+        v0 = dt.datetime.strptime(m.group(3), "%Y%m%dT%H%M%S")
+        v1 = dt.datetime.strptime(m.group(4), "%Y%m%dT%H%M%S")
+        if v0 <= t0 and v1 >= t1:
+            prod = re.search(r"_OPOD_(\d{8}T\d{6})_", n).group(1)
+            cands.append((0 if m.group(2) == "POEORB" else 1, "".join(c for c in prod if c.isdigit()), n))
+    if not cands:
+        return None
+    cands.sort(key=lambda c: (c[0], -int(c[1])))
+    return cands[0][2]
+
+
+def download_orbits(by_safe, dest):
+    """Precise (else restituted) orbit for every acquisition, from step.esa.int, unzipped
+    into dest.  by_safe: {safe_path: (sat, t0, t1)}.  Returns the number of failures."""
+    import io
+    import urllib.request
+    have = glob.glob(os.path.join(dest, "*.EOF"))
+    cache, fails = {}, 0
+    todo = [(s, i) for s, i in by_safe.items() if not pick_orbit(have, *i)]
+    for k, (safe, (sat, t0, t1)) in enumerate(todo, 1):
+        names = []
+        for kind in ("POEORB", "RESORB"):
+            months = {(t0 - dt.timedelta(days=1)).strftime("%Y/%m"), t0.strftime("%Y/%m")}
+            for ym in sorted(months):
+                url = f"{ORBIT_URL}/{kind}/{sat}/{ym}/"
+                if url not in cache:
+                    try:
+                        with urllib.request.urlopen(url, timeout=60) as r:
+                            cache[url] = listing_names(r.read().decode("utf-8", "replace"))
+                    except Exception as e:
+                        log(f"  orbit listing {url}: {e}")
+                        cache[url] = []
+                names += [(url, n) for n in cache[url]]
+            if choose_orbit_name([n for _, n in names], sat, t0, t1):
+                break
+        pick = choose_orbit_name([n for _, n in names], sat, t0, t1)
+        if not pick:
+            log(f"  no orbit found for {os.path.basename(safe)}")
+            fails += 1
+            continue
+        url = dict((n, u) for u, n in names)[pick] + pick
+        progress(f"downloading orbit {pick}", k, len(todo))
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                blob = r.read()
+            if pick.endswith(".zip"):
+                with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+                    for member in zf.namelist():
+                        if member.endswith(".EOF"):
+                            with open(os.path.join(dest, os.path.basename(member)), "wb") as f:
+                                f.write(zf.read(member))
+            else:
+                with open(os.path.join(dest, pick), "wb") as f:
+                    f.write(blob)
+            have = glob.glob(os.path.join(dest, "*.EOF"))
+        except Exception as e:
+            log(f"  download failed {url}: {e}")
+            fails += 1
+    return fails
+
+
+def missing_shared_libs(progs):
+    """{program: message} for compiled programs that cannot start (missing .so)."""
+    bad = {}
+    for c in progs:
+        path = shutil.which(c)
+        if not path:
+            continue
+        try:
+            r = subprocess.run([path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               timeout=20, errors="replace")
+            out = r.stdout
+        except Exception as e:
+            out = str(e)
+        if "error while loading shared libraries" in out:
+            bad[c] = out.strip().splitlines()[-1]
+    return bad
+
+
 # --------------------------------------------------------------- network ---
 def components(nodes, pairs):
     parent = {n: n for n in nodes}
@@ -305,6 +416,7 @@ def parse_args():
     ap.add_argument("--pins")
     ap.add_argument("--pin-margin", type=float, default=0.05)
     ap.add_argument("--orbit-dir")
+    ap.add_argument("--no-orbit-download", action="store_true")
     ap.add_argument("--dem")
     ap.add_argument("--region")
     ap.add_argument("--dem-pad", type=float, default=0.2)
@@ -353,6 +465,16 @@ def main():
     missing = [c for c in need if shutil.which(c) is None]
     if missing:
         sys.exit(f"not on PATH: {', '.join(missing)} (conda activate gmtsar; export PATH=$GMTSAR/bin:$PATH)")
+    # compiled programs must be able to START (real report 2026-12-01: every make_s1a_tops call
+    # failed with "libgmt.so.6: cannot open shared object file", all 54 dates were skipped)
+    bad = missing_shared_libs(["make_s1a_tops", "ext_orb_s1a", "SAT_llt2rat", "assemble_tops",
+                               "stitch_tops", "resamp", "SAT_baseline"])
+    if bad:
+        sys.exit("these compiled GMTSAR programs cannot start (missing shared library):\n  "
+                 + "\n  ".join(f"{c}: {m}" for c, m in bad.items())
+                 + "\nActivate the env they were built against (conda activate gmtsar) and retry; "
+                   "if it is active, run `ldd $(which make_s1a_tops) | grep 'not found'` and see "
+                   "the note in the s1_stack_auto docstring.")
 
     os.makedirs(case, exist_ok=True)
     os.chdir(case)
@@ -466,6 +588,12 @@ def main():
     if os.path.isfile(flag) and fr:
         log(f"already done: {len(fr)} framed dates in reframed/ (delete {flag} to redo)")
     else:
+        if not a.no_orbit_download:
+            progress(f"orbits for {len(safes)} products (POEORB, else RESORB) from step.esa.int")
+            nfail = download_orbits({s: safe_info(s) for s in safes}, "reframed")
+            if nfail:
+                log(f"  WARNING: {nfail} product(s) without a downloaded orbit; "
+                    "organize_files_tops_linux.csh will try its own download")
         for mode in (1, 2):
             progress(f"organize_files_tops_linux.csh mode {mode} ({len(by_date)} dates)")
             sh(f"organize_files_tops_linux.csh SAFE_filelist pins.ll {mode} {pol}", cwd="reframed", check=False)

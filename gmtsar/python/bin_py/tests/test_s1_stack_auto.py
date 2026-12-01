@@ -152,6 +152,35 @@ class Helpers(unittest.TestCase):
         self.assertIn("RESORB", S.pick_orbit(e[:1], "S1A", t0, t1))
         self.assertIsNone(S.pick_orbit(e, "S1C", t0, t1))
 
+    def test_orbit_listing_and_choice(self):
+        html = ('<a href="S1A_OPER_AUX_POEORB_OPOD_20251224T070000_V20251203T225942_20251205T005942.EOF.zip">x</a>'
+                '<a href="S1A_OPER_AUX_POEORB_OPOD_20251225T080000_V20251203T225942_20251205T005942.EOF.zip">x</a>'
+                '<a href="S1A_OPER_AUX_POEORB_OPOD_20251225T080000_V20251203T225942_20251205T005942.EOF.zip">dup</a>'
+                '<a href="S1A_OPER_AUX_RESORB_OPOD_20251204T040713_V20251204T001051_20251204T032821.EOF.zip">x</a>'
+                '<a href="S1C_OPER_AUX_POEORB_OPOD_20251225T080000_V20251203T225942_20251205T005942.EOF.zip">x</a>')
+        names = S.listing_names(html)
+        self.assertEqual(len(names), 4)                         # duplicate link dropped
+        t0, t1 = dt.datetime(2025, 12, 4, 1, 59, 7), dt.datetime(2025, 12, 4, 1, 59, 59)
+        # two POEORB for the same day (what broke the csh downloader): latest production wins
+        self.assertIn("_OPOD_20251225T080000_", S.choose_orbit_name(names, "S1A", t0, t1))
+        self.assertIn("RESORB", S.choose_orbit_name([n for n in names if "RESORB" in n], "S1A", t0, t1))
+        self.assertIsNone(S.choose_orbit_name(names, "S1A", t0 + dt.timedelta(days=3), t1 + dt.timedelta(days=3)))
+
+    def test_missing_shared_libs(self):
+        d = tempfile.mkdtemp()
+        p = Path(d, "fakeprog")
+        p.write_text("#!/bin/sh\necho 'fakeprog: error while loading shared libraries: libgmt.so.6: "
+                     "cannot open shared object file: No such file or directory'\nexit 127\n")
+        p.chmod(0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = f"{d}:{old}"
+        try:
+            bad = S.missing_shared_libs(["fakeprog", "no_such_program_xyz"])
+        finally:
+            os.environ["PATH"] = old
+        self.assertEqual(list(bad), ["fakeprog"])
+        self.assertIn("libgmt.so.6", bad["fakeprog"])
+
     def test_merge_mode(self):
         self.assertEqual([S.merge_mode(x) for x in ([1, 2, 3], [1, 2], [2, 3], [1, 3])], [0, 1, 2, None])
 
@@ -179,7 +208,7 @@ class EndToEnd(unittest.TestCase):
     def run_it(self, *extra, code=0, env=None):
         e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_LOG=str(self.log), **(env or {}))
         r = subprocess.run([sys.executable, str(SCRIPT), str(self.case / "data"), MASTER,
-                            "--max-days", "24", "--max-bperp", "100", *extra],
+                            "--max-days", "24", "--max-bperp", "100", "--no-orbit-download", *extra],
                            env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.assertEqual(r.returncode, code, r.stdout[-4000:])
         return r.stdout
