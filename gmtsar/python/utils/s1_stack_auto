@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""s1_stack_auto -- run the GMTSAR Sentinel-1 TOPS batch workflow from start to finish,
+from a folder of SAFE products (or their .zip files) to merged, unwrapped, geocoded
+interferograms.  No ionospheric correction.
+
+Usage:
+    s1_stack_auto DATA_DIR MASTER_DATE --max-days DAYS --max-bperp METERS [options]
+
+    DATA_DIR      folder with the Sentinel-1 IW SLC products: *.SAFE directories and/or
+                  *.zip files (unzipped into DATA_DIR).  The case directory is its parent
+                  (or --case DIR); everything else is created there.
+    MASTER_DATE   reference date YYYYMMDD (or any SAFE/zip name containing it)
+    --max-days    longest interferogram time span (days, inclusive)
+    --max-bperp   largest perpendicular-baseline difference (m, inclusive)
+
+It follows the GMTSAR Sentinel-1 batch documentation (gmtsar.github.io: S1 Batch
+Preprocessing / Interferograms / Merging) and runs the upstream TOPS scripts:
+
+  setup    case layout (data/ orbit/ reframed/ topo/ F1..F3/ merge/), unzip, framing pins,
+           DEM (make_dem over the footprints)
+  frame    organize_files_tops_linux.csh modes 1 and 2 in reframed/: stitches each date's
+           frames along track and cuts them to the pins (one SAFE per date, all with the
+           same bursts), and downloads the precise orbits (falls back to restituted)
+  preproc  per subswath: raw/ links, data.in (master first), preproc_batch_tops.csh mode 2
+           (alignment to the master, baseline_table.dat)
+  pairs    select_pairs on F<first>/baseline_table.dat -> intf.in, copied to every subswath
+  intf     per subswath: batch_tops.config, topo_ra (proc_stage 1, first pair), then
+           intf_tops.csh for every pair -> F<n>/intf_all/<pair>/
+  merge    create_merge_input.csh -> merge_list (master pair first), merge_batch.csh:
+           merges the subswaths, unwraps (snaphu) and geocodes -> merge/<pair>/
+           (with a single subswath there is no merge: intf_tops unwraps and geocodes)
+
+Framing: the two pins (pins.ll) are placed automatically in the middle of the swath,
+--pin-margin degrees inside the along-track range that EVERY date covers (from the
+footprints in each manifest.safe), in acquisition order (descending: north first).
+Override with --pins FILE (lon lat per line, in acquisition order).
+
+Config (written by this script; GMTSAR S1 documentation values):
+  filter_wavelength = 200, dec_factor = 2, range_dec = 8, azimuth_dec = 2 (TOPS pixels are
+  ~2.3 m x 14 m), topo_phase = 1, shift_topo = 0, near_interp = 1, defomax = 0,
+  switch_land = 0, mask_water = 0, correct_iono = 0, threshold_geocode = .12,
+  threshold_snaphu = 0.2 at the unwrapping stage (merge/, or the single subswath);
+  subswath interferograms are not unwrapped or geocoded before merging (both = 0).
+  --set KEY=VALUE changes any of them (threshold_snaphu/threshold_geocode: final stage).
+
+Options:
+  --case DIR            case directory (default: the parent of DATA_DIR)
+  --subswaths 1 2 3     subswaths to process (default all three; 1 2 or 2 3 also merge)
+  --pol vv              polarization (default: vv, else hh if there is no vv)
+  --pins FILE           framing pins instead of the automatic ones
+  --pin-margin DEG      automatic pins: inset from the common coverage (default 0.05)
+  --orbit-dir DIR       pre-downloaded .EOF files to use (linked into reframed/)
+  --dem FILE | --region W/E/S/N   DEM instead of make_dem over the footprints
+  --dem-pad DEG         DEM margin around the footprints (default 0.2)
+  --jobs N              interferograms in parallel (intf_tops_parallel.csh, needs GNU parallel)
+  --set KEY=VALUE       config value (repeatable)
+  --stop-after STAGE    stop after setup|frame|preproc|pairs|intf|merge
+
+Each stage is skipped if its outputs exist, so rerunning resumes; each is checked by its
+outputs (the csh scripts do not stop on errors).  Following the run:
+  <case>/s1_stack_auto.status   current stage and item (">>>" progress line)
+  <case>/s1_stack_auto.log      everything; grep '>>>' s1_stack_auto.log | tail
+"""
+import argparse
+import datetime as dt
+import glob
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+STAGES = ["setup", "frame", "preproc", "pairs", "intf", "merge"]
+LOG = None
+STATUS = "s1_stack_auto.status"
+_STAGE = ""
+
+# batch_tops.config, written in full.  NO comments: the csh scripts read values with
+# `grep key config | awk '{print $3}'`, so a comment mentioning a key would be read too.
+CONFIG_DEFAULTS = [
+    ("proc_stage", "1"), ("master_image", ""), ("num_patches", ""), ("earth_radius", ""),
+    ("near_range", ""), ("fd1", ""), ("topo_phase", "1"), ("shift_topo", "0"),
+    ("region_cut", ""), ("filter_wavelength", "200"), ("dec_factor", "2"),
+    ("range_dec", "8"), ("azimuth_dec", "2"), ("threshold_snaphu", "0.2"),
+    ("near_interp", "1"), ("switch_land", "0"), ("mask_water", "0"), ("defomax", "0"),
+    ("threshold_geocode", ".12"), ("correct_iono", "0"), ("iono_skip_est", "1"),
+]
+FINAL_ONLY = ("threshold_snaphu", "threshold_geocode")
+
+
+# ------------------------------------------------------------------ helpers ---
+def log(msg=""):
+    print(msg, flush=True)
+    if LOG:
+        LOG.write(msg + "\n")
+        LOG.flush()
+
+
+def status(line):
+    try:
+        with open(STATUS, "w") as f:
+            f.write(f"{_STAGE} | {line.strip()}\n")
+    except OSError:
+        pass
+
+
+def progress(msg, i=None, n=None):
+    count = f"[{i}/{n}] " if i is not None and n is not None else ""
+    line = f">>> {dt.datetime.now():%Y-%m-%d %H:%M:%S} | s1_stack_auto {_STAGE.split(' (')[0]} | {count}{msg}"
+    log(line)
+    status(line)
+
+
+def banner(stage, text):
+    global _STAGE
+    now = dt.datetime.now()
+    _STAGE = f"stage {STAGES.index(stage) + 1}/{len(STAGES)} {stage} (since {now:%H:%M})"
+    line = f">>> {now:%Y-%m-%d %H:%M:%S} | s1_stack_auto | stage {STAGES.index(stage) + 1}/{len(STAGES)} {stage}: {text}"
+    log(f"\n{'=' * 78}\n{line}\n{'=' * 78}")
+    status(line)
+
+
+def fail(msg):
+    log(f"\ns1_stack_auto: STOPPED: {msg}")
+    status(f"STOPPED {dt.datetime.now():%Y-%m-%d %H:%M:%S}: {msg}")
+    sys.exit(1)
+
+
+def sh(cmd, cwd=None, on_line=None, check=True):
+    """Run a shell command, streaming output to screen + log; on_line(line) sees each line."""
+    log(f"$ {cmd}" + (f"    (in {cwd})" if cwd else ""))
+    p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, bufsize=1, errors="replace")
+    for line in p.stdout:
+        sys.stdout.write(line)
+        if LOG:
+            LOG.write(line)
+        if line.startswith(">>>"):
+            status(line)
+        if on_line:
+            on_line(line)
+    p.wait()
+    if LOG:
+        LOG.flush()
+    if check and p.returncode != 0:
+        fail(f"command failed (exit {p.returncode}): {cmd}")
+    return p.returncode
+
+
+def link(src, dst):
+    if os.path.lexists(dst):
+        os.remove(dst)
+    os.symlink(os.path.abspath(src), dst)
+
+
+def write_config(path, values):
+    with open(path, "w") as f:
+        for k, v in values:
+            f.write(f"{k} = {v}\n".replace(" = \n", " =\n"))
+
+
+def cfg_get(path, key, default=None):
+    with open(path) as f:
+        for line in f:
+            p = line.split()
+            if p and p[0] == key:
+                return p[2] if len(p) >= 3 else default
+    return default
+
+
+def prm_value(path, key):
+    with open(path) as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 3 and p[0] == key:
+                return p[2]
+    return None
+
+
+# ------------------------------------------------------------- SAFE names ---
+SAFE_RE = re.compile(r"^(S1[A-D])_IW_SLC__1S(..)_(\d{8})T(\d{6})_(\d{8})T(\d{6})_\d{6}_[0-9A-F]{6}_[0-9A-F]{4}")
+
+
+def safe_info(name):
+    """(sat, start datetime, stop datetime) from a SAFE/zip name, or None."""
+    m = SAFE_RE.match(os.path.basename(name))
+    if not m:
+        return None
+    f = lambda d, t: dt.datetime.strptime(d + t, "%Y%m%d%H%M%S")
+    return m.group(1), f(m.group(3), m.group(4)), f(m.group(5), m.group(6))
+
+
+def manifest_footprint(safe_dir):
+    """(pass 'ASCENDING'/'DESCENDING', [(lon, lat), ...]) from manifest.safe."""
+    txt = open(os.path.join(safe_dir, "manifest.safe"), errors="replace").read()
+    m = re.search(r"<gml:coordinates>([^<]+)</gml:coordinates>", txt)
+    p = re.search(r"<s1:pass>\s*(\w+)\s*</s1:pass>", txt)
+    if not m:
+        raise ValueError(f"no footprint in {safe_dir}/manifest.safe")
+    pts = []
+    for tok in m.group(1).split():
+        lat, lon = (float(v) for v in tok.split(","))          # gml order: lat,lon
+        pts.append((lon, lat))
+    return (p.group(1).upper() if p else ""), pts
+
+
+def lon_mid_at(poly, lat):
+    """Middle of the polygon's longitudes at latitude lat (None if lat is outside)."""
+    xs = []
+    n = len(poly)
+    for k in range(n):
+        (x1, y1), (x2, y2) = poly[k], poly[(k + 1) % n]
+        if (y1 - lat) * (y2 - lat) <= 0 and y1 != y2:
+            xs.append(x1 + (lat - y1) * (x2 - x1) / (y2 - y1))
+    return (min(xs) + max(xs)) / 2 if xs else None
+
+
+def centre_lat_range(poly):
+    """Latitude range of a footprint along its centre line.  The 4-corner footprint is a
+    tilted parallelogram, so its corner min/max overstate the coverage in the middle of
+    the swath: use the mean of the two lowest and of the two highest corners."""
+    ys = sorted(y for _, y in poly)
+    if len(ys) >= 4:
+        return (ys[0] + ys[1]) / 2, (ys[-1] + ys[-2]) / 2
+    return ys[0], ys[-1]
+
+
+def auto_pins(by_date, margin):
+    """Two pins (lon, lat) in acquisition order, in the middle of the swath and inside the
+    latitude range every date covers.  by_date: {date: (pass, [polygons])}; a date's frames
+    are assumed contiguous (organize_files_tops skips dates with gaps anyway)."""
+    rng = {d: [centre_lat_range(p) for p in polys] for d, (_, polys) in by_date.items()}
+    lo = max(min(r[0] for r in rs) for rs in rng.values())
+    hi = min(max(r[1] for r in rs) for rs in rng.values())
+    lo, hi = lo + margin, hi - margin
+    if hi <= lo:
+        raise ValueError("the dates have no common along-track coverage (after the margin)")
+    passes = {p for p, _ in by_date.values() if p}
+    if len(passes) > 1:
+        raise ValueError(f"mixed passes {passes}: use one track")
+    desc = passes == {"DESCENDING"}
+    polys = [poly for _, ps in by_date.values() for poly in ps]
+
+    def pin(lat):
+        mids = [m for m in (lon_mid_at(p, lat) for p in polys) if m is not None]
+        return (sum(mids) / len(mids), lat)
+    pins = [pin(hi), pin(lo)] if desc else [pin(lo), pin(hi)]
+    return pins, ("DESCENDING" if desc else "ASCENDING")
+
+
+# ----------------------------------------------------------------- orbits ---
+EOF_RE = re.compile(r"(S1[A-D])_OPER_AUX_(POEORB|RESORB)_OPOD_\d{8}T\d{6}_V(\d{8}T\d{6})_(\d{8}T\d{6})\.EOF$")
+
+
+def pick_orbit(eofs, sat, t0, t1):
+    """Best .EOF covering [t0, t1] for satellite sat (POEORB preferred), or None."""
+    best = None
+    for e in eofs:
+        m = EOF_RE.search(os.path.basename(e))
+        if not m or m.group(1) != sat:
+            continue
+        v0 = dt.datetime.strptime(m.group(3), "%Y%m%dT%H%M%S")
+        v1 = dt.datetime.strptime(m.group(4), "%Y%m%dT%H%M%S")
+        if v0 <= t0 and v1 >= t1:
+            rank = 0 if m.group(2) == "POEORB" else 1
+            if best is None or rank < best[0]:
+                best = (rank, e)
+    return best[1] if best else None
+
+
+# --------------------------------------------------------------- network ---
+def components(nodes, pairs):
+    parent = {n: n for n in nodes}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b in pairs:
+        parent[find(a)] = find(b)
+    groups = {}
+    for n in nodes:
+        groups.setdefault(find(n), []).append(n)
+    return sorted(groups.values(), key=len, reverse=True)
+
+
+def merge_mode(subs):
+    s = tuple(sorted(subs))
+    return {(1, 2, 3): 0, (1, 2): 1, (2, 3): 2}.get(s)
+
+
+# ------------------------------------------------------------------- main ---
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("data_dir")
+    ap.add_argument("master")
+    ap.add_argument("--max-days", type=float, required=True)
+    ap.add_argument("--max-bperp", type=float, required=True)
+    ap.add_argument("--case")
+    ap.add_argument("--subswaths", type=int, nargs="+", default=[1, 2, 3], choices=[1, 2, 3])
+    ap.add_argument("--pol")
+    ap.add_argument("--pins")
+    ap.add_argument("--pin-margin", type=float, default=0.05)
+    ap.add_argument("--orbit-dir")
+    ap.add_argument("--dem")
+    ap.add_argument("--region")
+    ap.add_argument("--dem-pad", type=float, default=0.2)
+    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    ap.add_argument("--stop-after", choices=STAGES)
+    # values starting with "-" (western longitudes) would be read as options: glue them
+    argv, k = [], 1
+    while k < len(sys.argv):
+        tok = sys.argv[k]
+        if tok in ("--region", "--set") and k + 1 < len(sys.argv):
+            argv.append(f"{tok}={sys.argv[k + 1]}")
+            k += 2
+        else:
+            argv.append(tok)
+            k += 1
+    return ap.parse_args(argv)
+
+
+def main():
+    global LOG
+    a = parse_args()
+    subs = sorted(set(a.subswaths))
+    mmode = merge_mode(subs) if len(subs) > 1 else None
+    if len(subs) > 1 and mmode is None:
+        sys.exit("subswaths 1 and 3 cannot be merged without 2: use 1 2 3, 1 2, 2 3 or one subswath")
+    m = re.search(r"(\d{8})", os.path.basename(a.master))
+    if not m:
+        sys.exit(f"MASTER_DATE must contain a date YYYYMMDD, got {a.master!r}")
+    mdate = m.group(1)
+    data = os.path.abspath(os.path.expanduser(a.data_dir))
+    case = os.path.abspath(os.path.expanduser(a.case)) if a.case else os.path.dirname(data)
+    if not os.path.isdir(data):
+        sys.exit(f"no such directory: {data}")
+    sets = []
+    for kv in a.set:
+        if "=" not in kv:
+            sys.exit(f"--set needs KEY=VALUE, got {kv!r}")
+        k, v = kv.split("=", 1)
+        sets.append((k.strip(), v.strip()))
+    need = ["gmt", "csh", "wget", "unzip", "make_dem", "select_pairs", "make_s1a_tops", "ext_orb_s1a",
+            "organize_files_tops_linux.csh", "create_frame_tops.csh", "preproc_batch_tops.csh",
+            "intf_tops.csh", "create_merge_input.csh", "merge_batch.csh"]
+    if a.jobs > 1:
+        need += ["intf_tops_parallel.csh", "parallel"]
+    missing = [c for c in need if shutil.which(c) is None]
+    if missing:
+        sys.exit(f"not on PATH: {', '.join(missing)} (conda activate gmtsar; export PATH=$GMTSAR/bin:$PATH)")
+
+    os.makedirs(case, exist_ok=True)
+    os.chdir(case)
+    LOG = open("s1_stack_auto.log", "a")
+    log(f"\ns1_stack_auto started {dt.datetime.now():%Y-%m-%d %H:%M:%S}: case {case}, data {data}, "
+        f"master {mdate}, subswaths {subs}, max {a.max_days:g} days / {a.max_bperp:g} m")
+
+    def stop(s):
+        if a.stop_after == s:
+            log(f"\nstopped after stage {s} (--stop-after)")
+            status(f"stopped after stage {s} (--stop-after) {dt.datetime.now():%Y-%m-%d %H:%M:%S}")
+            return True
+        return False
+
+    # ---- setup -------------------------------------------------------------------
+    banner("setup", "layout, SAFE list, pins, DEM")
+    for d in ["orbit", "reframed", "topo", "merge"] + [f"F{n}/{s}" for n in subs for s in ("raw", "topo")]:
+        os.makedirs(d, exist_ok=True)
+    zips = sorted(glob.glob(os.path.join(data, "*.zip")))
+    for k, z in enumerate(zips, 1):
+        safe = os.path.join(data, os.path.basename(z)[:-4] + ".SAFE")
+        if not os.path.isdir(safe):
+            progress(f"unzipping {os.path.basename(z)}", k, len(zips))
+            with zipfile.ZipFile(z) as zf:
+                zf.extractall(data)
+    safes = sorted(s for s in glob.glob(os.path.join(data, "*.SAFE")) if safe_info(s))
+    if not safes:
+        fail(f"no Sentinel-1 IW SLC *.SAFE (or .zip) products in {data}")
+    by_date = {}
+    for s in safes:
+        sat, t0, _ = safe_info(s)
+        try:
+            ps, poly = manifest_footprint(s)
+        except (OSError, ValueError) as e:
+            fail(f"cannot read the footprint of {os.path.basename(s)}: {e}")
+        d = f"{t0:%Y%m%d}"
+        by_date.setdefault(d, ("", []))
+        by_date[d] = (ps or by_date[d][0], by_date[d][1] + [poly])
+    if mdate not in by_date:
+        fail(f"no product for the master date {mdate}; dates found: {', '.join(sorted(by_date))}")
+    log(f"{len(safes)} SAFE products, {len(by_date)} dates ({min(by_date)} .. {max(by_date)})")
+    with open("reframed/SAFE_filelist", "w") as f:
+        f.write("".join(s + "\n" for s in safes))
+    # polarization
+    pol = a.pol
+    if not pol:
+        tiffs = glob.glob(os.path.join(safes[0], "measurement", "*.tiff"))
+        pol = "vv" if any("-vv-" in t for t in tiffs) else ("hh" if any("-hh-" in t for t in tiffs) else "vv")
+    log(f"polarization: {pol}")
+    # pins
+    if a.pins:
+        shutil.copy(os.path.expanduser(a.pins), "reframed/pins.ll")
+        log(f"pins from {a.pins}")
+    elif not os.path.isfile("reframed/pins.ll"):
+        try:
+            pins, ps = auto_pins(by_date, a.pin_margin)
+        except ValueError as e:
+            fail(f"automatic framing pins: {e}; pass --pins FILE")
+        with open("reframed/pins.ll", "w") as f:
+            f.write("".join(f"{x:.5f} {y:.5f}\n" for x, y in pins))
+        log(f"pins ({ps.lower()}, acquisition order, common coverage minus {a.pin_margin:g} deg): "
+            + "; ".join(f"{x:.4f} {y:.4f}" for x, y in pins))
+    else:
+        log("reframed/pins.ll exists: kept")
+    # orbits supplied by the user
+    if a.orbit_dir:
+        eofs = glob.glob(os.path.join(os.path.expanduser(a.orbit_dir), "*.EOF"))
+        for e in eofs:
+            link(e, os.path.join("reframed", os.path.basename(e)))
+        log(f"{len(eofs)} orbit files linked from {a.orbit_dir}")
+    # DEM
+    if os.path.isfile("topo/dem.grd") and not a.dem:
+        log("topo/dem.grd exists: kept")
+    elif a.dem:
+        link(os.path.expanduser(a.dem), "topo/dem.grd")
+        log(f"topo/dem.grd -> {a.dem}")
+    else:
+        if a.region:
+            try:
+                W, E, S, N = (float(v) for v in a.region.split("/"))
+            except ValueError:
+                fail(f"--region must be W/E/S/N, got {a.region!r}")
+        else:
+            pts = [p for _, ps in by_date.values() for poly in ps for p in poly]
+            r = lambda v, f: round(f(v / 0.05) * 0.05, 6)
+            W, E = r(min(x for x, _ in pts) - a.dem_pad, math.floor), r(max(x for x, _ in pts) + a.dem_pad, math.ceil)
+            S, N = r(min(y for _, y in pts) - a.dem_pad, math.floor), r(max(y for _, y in pts) + a.dem_pad, math.ceil)
+        log(f"DEM extent: W {W:g} E {E:g} S {S:g} N {N:g}")
+        sh(f"make_dem {W:g} {E:g} {S:g} {N:g} 1", cwd="topo")
+        if not os.path.isfile("topo/dem.grd"):
+            fail("make_dem did not produce topo/dem.grd")
+    for n in subs:
+        link("topo/dem.grd", f"F{n}/topo/dem.grd")
+        link("topo/dem.grd", f"F{n}/raw/dem.grd")
+    link("topo/dem.grd", "merge/dem.grd")
+    if stop("setup"):
+        return
+
+    # ---- frame -------------------------------------------------------------------
+    banner("frame", "organize_files_tops_linux.csh: stitch + cut to the pins, orbits")
+
+    def framed():
+        out = {}
+        for s in sorted(glob.glob("reframed/F*_F*/*.SAFE"), key=os.path.getmtime):
+            info = safe_info(s)
+            if info:
+                out[f"{info[1]:%Y%m%d}"] = os.path.abspath(s)
+        return out
+    fr = framed()
+    flag = "reframed/.framing_done"              # organize ran to the end (some dates may be skipped)
+    if os.path.isfile(flag) and fr:
+        log(f"already done: {len(fr)} framed dates in reframed/ (delete {flag} to redo)")
+    else:
+        for mode in (1, 2):
+            progress(f"organize_files_tops_linux.csh mode {mode} ({len(by_date)} dates)")
+            sh(f"organize_files_tops_linux.csh SAFE_filelist pins.ll {mode} {pol}", cwd="reframed", check=False)
+        fr = framed()
+        if fr:
+            open(flag, "w").write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}\n")
+    skipped = sorted(set(by_date) - set(fr))
+    if skipped:
+        log(f"  WARNING: {len(skipped)} date(s) could not be framed (coverage, gaps or no orbit; "
+            f"see the log): {', '.join(skipped)}")
+    if mdate not in fr:
+        fail(f"the master date {mdate} could not be framed; check the pins (reframed/pins.ll) and orbits")
+    dates = sorted(fr)
+    eofs = glob.glob("reframed/*.EOF") + glob.glob("orbit/*.EOF")
+    orbit_of = {}
+    for d in dates:
+        sat, t0, t1 = safe_info(fr[d])
+        e = pick_orbit(eofs, sat, t0, t1)
+        if e is None:
+            fail(f"no orbit file covers {os.path.basename(fr[d])} (in reframed/ or orbit/); "
+                 "download it there or use --orbit-dir")
+        orbit_of[d] = os.path.abspath(e)
+    log(f"{len(dates)} framed dates, each with an orbit file")
+    if stop("frame"):
+        return
+
+    # ---- preproc -----------------------------------------------------------------
+    banner("preproc", "preproc_batch_tops.csh mode 2 per subswath (alignment to the master)")
+    order = [mdate] + [d for d in dates if d != mdate]
+    for si, n in enumerate(subs, 1):
+        raw = f"F{n}/raw"
+        stems = {}
+        for d in order:
+            xmls = glob.glob(os.path.join(fr[d], "annotation", f"*-iw{n}-slc-{pol}-*.xml"))
+            if len(xmls) != 1:
+                fail(f"{os.path.basename(fr[d])}: expected one iw{n} {pol} annotation, found {len(xmls)}")
+            stem = os.path.basename(xmls[0])[:-4]
+            tiff = os.path.join(fr[d], "measurement", stem + ".tiff")
+            if not os.path.isfile(tiff):
+                fail(f"missing {tiff}")
+            link(xmls[0], os.path.join(raw, stem + ".xml"))
+            link(tiff, os.path.join(raw, stem + ".tiff"))
+            link(orbit_of[d], os.path.join(raw, os.path.basename(orbit_of[d])))
+            stems[d] = stem
+        with open(f"{raw}/data.in", "w") as f:
+            f.write("".join(f"{stems[d]}:{os.path.basename(orbit_of[d])}\n" for d in order))
+        done = all(os.path.isfile(f"{raw}/S1_{d}_ALL_F{n}.SLC") for d in order) \
+            and os.path.isfile(f"{raw}/baseline_table.dat")
+        if done:
+            progress(f"F{n}: already aligned ({len(order)} dates)", si, len(subs))
+            continue
+        progress(f"F{n}: aligning {len(order)} dates to {mdate} (slow: ~1-3 h per subswath for ~30 dates)",
+                 si, len(subs))
+        cnt = [0]
+
+        def on_line(line, n=n, cnt=cnt):
+            if line.startswith("Shifting the master PRM"):
+                cnt[0] += 1
+                progress(f"F{n}: aligning repeat date {cnt[0]}/{len(order) - 1}")
+        sh("preproc_batch_tops.csh data.in dem.grd 2", cwd=raw, on_line=on_line, check=False)
+        miss = [d for d in order if not os.path.isfile(f"{raw}/S1_{d}_ALL_F{n}.SLC")]
+        if miss or not os.path.isfile(f"{raw}/baseline_table.dat"):
+            fail(f"F{n}: preproc_batch_tops.csh did not produce S1_<date>_ALL_F{n}.SLC for "
+                 f"{', '.join(miss) or '(baseline_table.dat missing)'}")
+    if stop("preproc"):
+        return
+
+    # ---- pairs -------------------------------------------------------------------
+    f0 = f"F{subs[0]}"
+    banner("pairs", f"network: <= {a.max_days:g} days, <= {a.max_bperp:g} m")
+    shutil.copy(f"{f0}/raw/baseline_table.dat", f"{f0}/baseline_table.dat")
+    sh(f"select_pairs baseline_table.dat {a.max_days + 1e-3:g} {a.max_bperp + 1e-3:g}", cwd=f0)
+    if not os.path.isfile(f"{f0}/intf.in"):
+        fail("select_pairs did not write intf.in")
+    with open(f"{f0}/intf.in") as f:
+        pairs = [tuple(l.strip().split(":")) for l in f if ":" in l]
+    if not pairs:
+        fail("no pairs within the thresholds: increase --max-days / --max-bperp")
+    for n in subs[1:]:
+        with open(f"F{n}/intf.in", "w") as f:
+            f.write("".join(f"{r.replace(f'_F{subs[0]}', f'_F{n}')}:{p.replace(f'_F{subs[0]}', f'_F{n}')}\n"
+                            for r, p in pairs))
+    pdates = lambda s: s.split("_")[1]
+    used = {pdates(x) for p in pairs for x in p}
+    comps = components(sorted(used), [(pdates(r), pdates(p)) for r, p in pairs])
+    log(f"{len(pairs)} pairs over {len(used)} of {len(dates)} dates; network plot {f0}/baseline.pdf")
+    unused = [d for d in dates if d not in used]
+    if unused:
+        log(f"  WARNING: {len(unused)} date(s) in no pair: {', '.join(unused)}")
+    if len(comps) > 1:
+        log(f"  WARNING: the network falls into {len(comps)} disconnected parts (a time series "
+            "cannot connect them): " + "; ".join(f"{c[0]}..{c[-1]}" for c in comps))
+    if mmode is not None and not any(pdates(r) == mdate for r, _ in pairs):
+        fail(f"merging needs a pair that starts on the master date {mdate} (merge_batch.csh uses "
+             "the first line's reference as the super-master): increase the thresholds or pick "
+             "an earlier master")
+    if stop("pairs"):
+        return
+
+    # ---- intf --------------------------------------------------------------------
+    final_here = mmode is None                    # single subswath: unwrap + geocode here
+    banner("intf", "intf_tops.csh per subswath" + (" (unwrap + geocode)" if final_here else
+                                                    " (wrapped; unwrapping after the merge)"))
+    snaphu_final = dict(CONFIG_DEFAULTS)["threshold_snaphu"]
+    geocode_final = dict(CONFIG_DEFAULTS)["threshold_geocode"]
+    for k, v in sets:
+        if k == "threshold_snaphu":
+            snaphu_final = v
+        if k == "threshold_geocode":
+            geocode_final = v
+
+    def config(path, master, stage, final):
+        vals = dict(CONFIG_DEFAULTS)
+        vals.update({"master_image": master, "proc_stage": str(stage)})
+        for k, v in sets:
+            if k not in FINAL_ONLY:
+                vals[k] = v
+        vals["threshold_snaphu"] = snaphu_final if final else "0"
+        vals["threshold_geocode"] = geocode_final if final else "0"
+        write_config(path, list(vals.items()) + [(k, v) for k, v in sets if k not in vals])
+
+    def final_file(final):
+        if not final:
+            return "phasefilt.grd"
+        geo = float(geocode_final or 0) != 0
+        unw = float(snaphu_final or 0) != 0
+        return ("unwrap_ll.grd" if unw else "phasefilt_ll.grd") if geo else ("unwrap.grd" if unw else "phasefilt.grd")
+
+    ids = {}
+    for n in subs:
+        Fn = f"F{n}"
+        master = f"S1_{mdate}_ALL_F{n}"
+        with open(f"{Fn}/intf.in") as f:
+            plist = [l.strip() for l in f if ":" in l]
+        pid = lambda s: int(float(prm_value(f"{Fn}/raw/{s}.PRM", "SC_clock_start")))
+        ids[n] = {l: f"{pid(l.split(':')[0])}_{pid(l.split(':')[1])}" for l in plist}
+        target = final_file(final_here)
+        todo = [l for l in plist if not os.path.isfile(f"{Fn}/intf_all/{ids[n][l]}/{target}")]
+        if not todo:
+            progress(f"{Fn}: all {len(plist)} interferograms done")
+            continue
+        if not os.path.isfile(f"{Fn}/topo/trans.dat"):
+            config(f"{Fn}/batch_tops.config", master, 1, final_here)
+            with open(f"{Fn}/one.in", "w") as f:
+                f.write(todo[0] + "\n")
+            progress(f"{Fn}: topography in radar coordinates + first pair {ids[n][todo[0]]} (proc_stage 1)",
+                     1, len(todo))
+            sh("intf_tops.csh one.in batch_tops.config", cwd=Fn, check=False)
+            if not os.path.isfile(f"{Fn}/topo/trans.dat"):
+                fail(f"{Fn}: intf_tops.csh stage 1 did not produce topo/trans.dat (see the log)")
+            todo = todo[1:]
+        config(f"{Fn}/batch_tops.config", master, 2, final_here)
+        if a.jobs > 1 and todo:
+            with open(f"{Fn}/todo.in", "w") as f:
+                f.write("".join(l + "\n" for l in todo))
+            progress(f"{Fn}: {len(todo)} interferograms, {a.jobs} in parallel")
+            sh(f"intf_tops_parallel.csh todo.in batch_tops.config {a.jobs}", cwd=Fn, check=False)
+        else:
+            for k, l in enumerate(todo, 1):
+                with open(f"{Fn}/one.in", "w") as f:
+                    f.write(l + "\n")
+                progress(f"{Fn}: pair {ids[n][l]} ({l})", k, len(todo))
+                sh("intf_tops.csh one.in batch_tops.config", cwd=Fn, check=False)
+        miss = [ids[n][l] for l in plist if not os.path.isfile(f"{Fn}/intf_all/{ids[n][l]}/{target}")]
+        if miss:
+            fail(f"{Fn}: {len(miss)} pair(s) without intf_all/<pair>/{target}: {', '.join(miss[:8])}"
+                 + (" ..." if len(miss) > 8 else ""))
+    if stop("intf") or mmode is None:
+        if mmode is None:
+            done = (f"FINISHED {dt.datetime.now():%Y-%m-%d %H:%M:%S}: single subswath F{subs[0]}, "
+                    f"products in F{subs[0]}/intf_all/<pair>/, log {case}/s1_stack_auto.log")
+            log("\n" + done)
+            status(done)
+        return
+
+    # ---- merge -------------------------------------------------------------------
+    banner("merge", f"merge_batch.csh: merge F{'+F'.join(map(str, subs))}, unwrap (snaphu {snaphu_final}), geocode")
+    plist0 = list(ids[subs[0]])
+    pair_ids = [ids[subs[0]][l] for l in plist0]
+    for n in subs[1:]:                      # same pair dirs in every subswath (same dates)
+        if sorted(ids[n].values()) != sorted(pair_ids):
+            fail(f"pair directories differ between F{subs[0]} and F{n}: check intf_all/")
+    first = next(ids[subs[0]][l] for l in plist0 if l.split(":")[0].split("_")[1] == mdate)
+    target = final_file(True)
+    todo = [p for p in pair_ids if not os.path.isfile(f"merge/{p}/{target}")]
+    if not todo:
+        log(f"already done: every pair has merge/<pair>/{target}")
+    else:
+        config("merge/batch_tops.config", f"S1_{mdate}_ALL_F{subs[0]}", 2, True)
+        lst = [first] + [p for p in todo if p != first]   # super-master pair must come first
+        with open("merge/intflist", "w") as f:
+            f.write("".join(p + "\n" for p in lst))
+        sh(f"create_merge_input.csh intflist .. {mmode} > merge_list", cwd="merge", check=False)
+        with open("merge/merge_list") as f:
+            lines = [l.strip() for l in f if l.strip()]
+        if len(lines) != len(lst):
+            fail(f"create_merge_input.csh wrote {len(lines)} lines for {len(lst)} pairs (see merge/merge_list)")
+        cnt = [0]
+
+        def on_line(line):
+            if line.strip() == "Merging START":
+                cnt[0] += 1
+                progress(f"merging, unwrapping, geocoding pair {lst[min(cnt[0], len(lst)) - 1]}",
+                         cnt[0], len(lst))
+            elif "SNAPHU.CSH - START" in line and cnt[0]:
+                progress(f"unwrapping pair {lst[cnt[0] - 1]}", cnt[0], len(lst))
+        sh("merge_batch.csh merge_list batch_tops.config", cwd="merge", on_line=on_line, check=False)
+        miss = [p for p in pair_ids if not os.path.isfile(f"merge/{p}/{target}")]
+        if miss:
+            fail(f"{len(miss)} pair(s) without merge/<pair>/{target}: {', '.join(miss[:8])}"
+                 + (" ..." if len(miss) > 8 else ""))
+    done = (f"FINISHED {dt.datetime.now():%Y-%m-%d %H:%M:%S}: {len(pair_ids)} merged interferograms in "
+            f"merge/<pair>/, log {case}/s1_stack_auto.log")
+    log("\n" + done)
+    status(done)
+
+
+if __name__ == "__main__":
+    main()
