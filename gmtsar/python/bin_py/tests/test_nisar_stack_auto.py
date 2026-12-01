@@ -119,6 +119,7 @@ class T(unittest.TestCase):
         self.assertEqual(cfg.count("threshold_snaphu"), 1)              # replaced, not appended
         self.assertIn("intf_skip_existing = 1", cfg)
         self.assertIn("iono_method = sbas", cfg)
+        self.assertIn("correct_iono = 0", cfg)
         self.assertEqual((self.case / "data.in").read_text().splitlines()[0], GRAN[1])
         self.assertTrue((self.case / "intf_iono_sbas").is_dir())
         self.assertIn("FINISHED", out)
@@ -161,6 +162,10 @@ class T(unittest.TestCase):
         self.assertEqual(steps, ["1", "2"])
         self.assertTrue((self.case / "raw" / "intf.in").is_file())
         self.assertIn("stopped after stage pairs", (self.case / "nisar_stack_auto.status").read_text())
+
+    def test_default_method_is_sbas(self):
+        self.run_it("--max-bperp", "500", "--stop-after", "setup")
+        self.assertIn("iono_method = sbas", (self.case / "config.NSR_A.txt").read_text())
 
     def test_set_overrides_auto_defaults(self):
         self.run_it("--max-bperp", "500", "--stop-after", "setup", "--set", "threshold_snaphu=0.3",

@@ -14,7 +14,8 @@ Usage (from anywhere):
 Stages (each is skipped if its outputs already exist, so a rerun resumes where it stopped):
   setup     data.in (master first), config.NSR_A.txt from pop_config; on a new config these
             override pop_config's defaults: threshold_snaphu = 0.1, near_interp = 1 (fill
-            low-coherence holes before unwrapping), intf_skip_existing = 1; then --set overrides
+            low-coherence holes before unwrapping), intf_skip_existing = 1, iono_method = sbas,
+            correct_iono = 0; then --set overrides
   dem       topo/dem.grd: extent = union of the granule footprints + --dem-pad, then make_dem
             (or --dem FILE / --region W/E/S/N)
   preproc   batch_processing step 1 (both bands); master_image written into the config
@@ -62,7 +63,10 @@ _STAGE = ""
 # config values that override pop_config's defaults on a NEW config (--set still wins)
 AUTO_DEFAULTS = [("threshold_snaphu", "0.1", "unwrapping is needed for the ionosphere step"),
                  ("near_interp", "1", "fill low-coherence holes before unwrapping"),
-                 ("intf_skip_existing", "1", "a rerun only builds missing interferograms")]
+                 ("intf_skip_existing", "1", "a rerun only builds missing interferograms"),
+                 ("iono_method", "sbas", "per-pair filter, then full-resolution SBAS-like screens"),
+                 ("correct_iono", "0", "no split-spectrum correction inside step 4: step 7 corrects "
+                                       "with Frequency B; both would correct twice")]
 
 
 # ------------------------------------------------------------------ helpers ---

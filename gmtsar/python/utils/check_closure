@@ -34,7 +34,11 @@ corrected and uncorrected closure should be identical; max |difference| is
 printed as a check.
 
 Output (in closure_<product>/): one PNG per loop (maps of both closures + a
-histogram, labelled with dates and pairs), stats.csv, and a table on screen.
+histogram, labelled with dates and pairs), stats.csv, a table on screen, and a
+contact sheet closure_overview.png: a small thumbnail of every loop's closure,
+uncorrected next to corrected, on ONE colour scale, to scan the whole stack at a
+glance (closure_overview_<k>.png pages if there are more than --sheet-loops loops;
+--no-sheet to skip).
 Needs numpy, matplotlib, netCDF4.
 """
 import argparse
@@ -225,6 +229,49 @@ def plot_loop(path, loop, names, product, results, vmax, stride, geographic, uni
     plt.close(fig)
 
 
+def thumbnail(c, ok, max_px=160):
+    """Small float32 copy of a closure map for the contact sheet (NaN outside ok)."""
+    s = max(1, int(np.ceil(max(c.shape) / max_px)))
+    return np.where(ok, c, np.nan)[::s, ::s].astype(np.float32)
+
+
+def short_label(label):
+    return {"uncorrected": "uncorr.", "ionosphere-corrected": "iono-corr."}.get(label, label[:12])
+
+
+def plot_sheet(path, entries, labels, product, vmax, unit, page="", ncols=4):
+    """Contact sheet: one cell per loop, holding a thumbnail per dataset side by side.
+    entries: list of (loop, [(thumb, rms) per dataset])."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    nd = len(labels)
+    ncols = max(1, min(ncols, len(entries)))
+    nrows = int(np.ceil(len(entries) / ncols))
+    fig, axs = plt.subplots(nrows, ncols * nd, figsize=(1.9 * ncols * nd, 2.05 * nrows + 0.9),
+                            squeeze=False)
+    im = None
+    for a in axs.ravel():
+        a.axis("off")
+    for e, (loop, thumbs) in enumerate(entries):
+        r, c0 = divmod(e, ncols)
+        for d, (th, rms) in enumerate(thumbs):
+            a = axs[r, c0 * nd + d]
+            im = a.imshow(th, origin="lower", cmap="RdBu_r", vmin=-vmax, vmax=vmax, aspect="auto",
+                          interpolation="nearest")
+            short = lambda i: date_of(i).strftime("%y%m%d")
+            a.set_title((f"{short(loop[0])}-{short(loop[1])}-{short(loop[2])}\n" if d == 0 else "\n")
+                        + f"{short_label(labels[d])} rms {rms:.2f}", fontsize=6.5)
+    fig.subplots_adjust(top=1 - 0.75 / fig.get_figheight(), hspace=0.45, wspace=0.08)
+    if im is not None:
+        fig.colorbar(im, ax=axs, shrink=0.6, fraction=0.02, pad=0.02, label=f"closure ({unit})")
+    fig.suptitle(f"{product} phase closure, {len(entries)} loops{page}: "
+                 + " | ".join(labels) + f"\nshared scale \u00b1{vmax:.3g} {unit}; median removed per loop; "
+                 "each loop = dates i-j-k (yymmdd)", fontsize=9, y=1 - 0.08 / fig.get_figheight())
+    fig.savefig(path, dpi=110, bbox_inches="tight")
+    plt.close(fig)
+
+
 def label_d(i):
     return date_of(i).isoformat()
 
@@ -248,6 +295,10 @@ def main():
                     help="do NOT subtract the median closure of each loop (default: it is removed, "
                          "because each pair's unwrapping fixes its phase only up to a constant)")
     ap.add_argument("--stride", type=int, default=2, help="subsample rows/cols for stats and plots (default 2)")
+    ap.add_argument("--no-sheet", action="store_true", help="do not write the contact sheet")
+    ap.add_argument("--sheet-loops", type=int, default=48,
+                    help="loops per contact-sheet page (default 48)")
+    ap.add_argument("--sheet-cols", type=int, default=4, help="loops per row on the contact sheet (default 4)")
     ap.add_argument("--vmax", type=float, default=None,
                     help="colour scale +-vmax in the product's unit (default: pi rad; for los*.grd, "
                          "which is in mm, the 98th percentile of |closure|)")
@@ -292,6 +343,7 @@ def main():
         print(f"analysing {len(loops)} evenly spread loops (--max-loops 0 for all)")
 
     rows = []
+    sheet = []                                   # (loop, [(thumbnail, rms) per dataset])
     print(f"\n{'loop':<38}{'dataset':<22}{'rms':>7}{'removed':>9}{'MAD-sig':>9}"
           + (f"{'|c|>.5':>8}" if unit == "rad" else f"{'unit':>6}")
           + (f"{'slip%':>7}" if (not wrapped and unit == "rad") else ""))
@@ -345,6 +397,8 @@ def main():
                                     for _, c, ok, _, _, _ in results])
                 vmax = max(float(np.percentile(v, 98)), 1e-6) if v.size else 1.0
         plot_loop(png, loop, names, product, results, vmax, a.stride, product.endswith("_ll.grd"), unit)
+        if not a.no_sheet and len(results) == len(sets):
+            sheet.append((loop, [(thumbnail(c, ok), st.get("rms", nan)) for _, c, ok, _, _, st in results]))
 
     keys = sorted({k for r in rows for k in r})
     with open(os.path.join(out, "stats.csv"), "w", newline="") as f:
@@ -352,6 +406,22 @@ def main():
         w.writeheader()
         w.writerows(rows)
     print(f"\nwrote {len(loops)} PNGs and stats.csv in {out}/")
+    if sheet:
+        vmax = a.vmax
+        if vmax is None:
+            vmax = np.pi
+            if unit != "rad":                    # one scale for every thumbnail
+                v = np.concatenate([np.abs(t[np.isfinite(t)]) for _, ts in sheet for t, _ in ts])
+                vmax = max(float(np.percentile(v, 98)), 1e-6) if v.size else 1.0
+        per = max(1, a.sheet_loops)
+        pages = [sheet[i:i + per] for i in range(0, len(sheet), per)]
+        for k, pg in enumerate(pages, 1):
+            name = "closure_overview.png" if len(pages) == 1 else f"closure_overview_{k}.png"
+            plot_sheet(os.path.join(out, name), pg, list(sets), product, vmax, unit,
+                       page="" if len(pages) == 1 else f" (page {k}/{len(pages)})", ncols=a.sheet_cols)
+        print(f"contact sheet{'s' if len(pages) > 1 else ''}: "
+              + ", ".join(os.path.join(out, "closure_overview.png" if len(pages) == 1
+                                       else f"closure_overview_{k}.png") for k in range(1, len(pages) + 1)))
 
 
 if __name__ == "__main__":

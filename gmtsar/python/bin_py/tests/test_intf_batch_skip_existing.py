@@ -64,5 +64,42 @@ class T(unittest.TestCase):
         self.assertEqual(built, [("b", "c")])
 
 
+
+class TConfigComments(unittest.TestCase):
+    """A comment that mentions a key must not be read as its value, and the
+    pop_config template must not shadow any key that way."""
+
+    def test_comment_ignored(self):
+        m = load()
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "c")
+        open(p, "w").write("#   (add a line; implies reuse_topo)\nmaster_image = x\n")
+        self.assertEqual(m._get_config(p, "reuse_topo", "0"), "0")
+        self.assertEqual(m._get_config(p, "master_image"), "x")
+
+    def test_template_has_no_shadowing_comment(self):
+        import re
+        import subprocess
+        out = subprocess.run([sys.executable, os.path.join(UTILS, "pop_config"), "NSR_A"],
+                             stdout=subprocess.PIPE).stdout.decode()
+        lines = out.splitlines()
+        keys = set()
+        for fn in os.listdir(UTILS):
+            fp = os.path.join(UTILS, fn)
+            if os.path.isfile(fp):
+                try:
+                    keys |= set(re.findall(r'_(?:get_config|cfg)\(\s*[\w.]+,\s*"(\w+)"', open(fp).read()))
+                except UnicodeDecodeError:
+                    pass
+        bad = []
+        for k in keys:
+            for ln in lines:
+                if k in ln and len(ln.split()) >= 3:
+                    if ln.split()[0] != k:
+                        bad.append((k, ln))
+                    break
+        self.assertEqual(bad, [])
+
+
 if __name__ == "__main__":
     unittest.main()
