@@ -49,6 +49,8 @@ elif name == "batch_processing":
             f"{s} 0 {12 * k} 0 {bperp[k]} 0 0\n" for k, s in enumerate(stems)))
         for s in stems:
             touch(f"raw/{s}.SLC"); touch(f"raw/{s[:-1]}B.SLC")
+        if os.path.exists("raw/.preproc_inprogress"):      # the real step removes its marker
+            os.remove("raw/.preproc_inprogress")
     elif step == "2":
         order = [l.strip() for l in open("raw/stem_data.in") if l.strip()]   # master first, as align_batch_nsr
         bad = os.environ.get("STUB_ALIGNFAIL", "")
@@ -77,6 +79,8 @@ elif name == "batch_processing":
             r, p = line.strip().split(":")
             cid = lambda s: int(float(open(f"SLC/{s}.PRM").read().split()[2]))
             touch(f"{d}/{cid(r)}_{cid(p)}/{f}")
+            if os.path.exists(f"{d}/{cid(r)}_{cid(p)}/.inprogress"):
+                os.remove(f"{d}/{cid(r)}_{cid(p)}/.inprogress")
     elif step == "8":
         os.makedirs("closure_unwrap.grd", exist_ok=True)
 '''
@@ -204,6 +208,23 @@ class T(unittest.TestCase):
         self.assertIn("NSR_20260125A could not be aligned and is excluded", out)
         self.assertNotIn("20260125", (self.case / "raw/intf.in").read_text())
         self.assertIn("20260125", (self.case / "excluded_dates.txt").read_text())
+
+    def test_interrupted_preproc_rerun(self):
+        self.run_it("--max-bperp", "500", "--stop-after", "align")
+        (self.case / "raw/.preproc_inprogress").write_text("x")      # killed during step 1
+        self.log.unlink()
+        self.run_it("--max-bperp", "500", "--stop-after", "preproc")
+        steps = [l.split()[4] for l in self.calls() if l.startswith("batch_processing")]
+        self.assertEqual(steps, ["1"])
+
+    def test_interrupted_intf_pair_rerun(self):
+        self.run_it("--max-bperp", "500", "--stop-after", "intf")
+        pair = next(p for p in (self.case / "intf").iterdir() if p.is_dir())
+        (pair / ".inprogress").write_text("x")
+        self.log.unlink()
+        self.run_it("--max-bperp", "500", "--stop-after", "intf")
+        steps = [l.split()[4] for l in self.calls() if l.startswith("batch_processing")]
+        self.assertEqual(steps, ["4"])
 
     def test_set_overrides_auto_defaults(self):
         self.run_it("--max-bperp", "500", "--stop-after", "setup", "--set", "threshold_snaphu=0.3",

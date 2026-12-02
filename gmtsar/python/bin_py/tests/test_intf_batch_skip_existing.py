@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 UTILS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "utils")
 sys.path.insert(0, UTILS)
@@ -57,6 +58,11 @@ class T(unittest.TestCase):
 
     def test_unfinished_not_skipped(self):
         built, _ = self.run_it("intf_skip_existing = 1\n", final_name="phasefilt.grd")
+        self.assertEqual(built, [("a", "b"), ("b", "c")])
+
+    def test_interrupted_pair_not_skipped(self):
+        Path("intf/1_2/.inprogress").write_text("x")
+        built, _ = self.run_it("intf_skip_existing = 1\n")
         self.assertEqual(built, [("a", "b"), ("b", "c")])
 
     def test_no_unwrap_uses_phasefilt_ll(self):

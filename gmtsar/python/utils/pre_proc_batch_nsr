@@ -116,6 +116,9 @@ def pre_proc_batch_nsr():
     master_name = names[0].split()[0]
     repeat_names = [ln.split()[0] for ln in names[1:]]
 
+    # in-progress marker (removed at the end): a run killed part-way leaves it, and
+    # nisar_stack_auto then knows the SLCs/baseline table may be incomplete or truncated
+    open(".preproc_inprogress", "w").write("pre_proc_batch_nsr running\n")
     print(f"band {band}\nSTART PREPROCESS A STACK OF NISAR IMAGES\n")
 
     N = 1 + len(repeat_names)
@@ -153,6 +156,7 @@ def pre_proc_batch_nsr():
         for stem in stems:
             f.write(stem + "\n")
 
+    os.remove(".preproc_inprogress")
     print(f"\nwrote stem_data.in ({len(stems)} scenes, band {band}) and baseline_table.dat")
     print("END PREPROCESS A STACK OF NISAR IMAGES")
 

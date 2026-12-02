@@ -92,7 +92,7 @@ elif name == "intf_tops.csh":
         r, p = l.strip().split(":")
         rid = open(f"raw/{r}.PRM").read().split()[2].split(".")[0]
         pid = open(f"raw/{p}.PRM").read().split()[2].split(".")[0]
-        if FAIL == f"intf:{rid}_{pid}":
+        if FAIL in (f"intf:{rid}_{pid}", "intf:all"):
             continue
         out = f"intf_all/{rid}_{pid}"
         touch(f"{out}/phasefilt.grd"); touch(f"{out}/corr.grd")
@@ -195,6 +195,12 @@ class EndToEnd(unittest.TestCase):
                   "intf_tops.csh", "create_merge_input.csh", "merge_batch.csh"):
             (self.bin / n).write_text(STUB)
             (self.bin / n).chmod(0o755)
+        share = self.d / "share" / "gmtsar" / "filters"
+        share.mkdir(parents=True)
+        (share / "gauss5x3").write_text("x")
+        sd = self.bin / "gmtsar_sharedir.csh"
+        sd.write_text(f"#!/bin/sh\necho {self.d}/share/gmtsar\n")
+        sd.chmod(0o755)
         self.case = self.d / "case"
         data = self.case / "data"
         for d in DATES:
@@ -290,6 +296,48 @@ class EndToEnd(unittest.TestCase):
     def test_skipped_date_warns(self):
         out = self.run_it("--stop-after", "frame", env={"STUB_SKIPDATE": "20240210"})
         self.assertIn("1 date(s) could not be framed", out)
+
+    def test_missing_sharedir_stops_at_start(self):
+        (self.bin / "gmtsar_sharedir.csh").unlink()
+        out = self.run_it(code=1)
+        self.assertIn("gmtsar_sharedir.csh does not point to the GMTSAR filters", out)
+
+    def test_three_failed_pairs_stop_early(self):
+        out = self.run_it("--subswaths", "1", "--max-days", "48", "--max-bperp", "500",
+                          env={"STUB_FAIL": "intf:all"}, code=1)
+        self.assertIn("the last 3 interferograms produced no", out)
+
+    def test_interrupted_merge_pair_redone(self):
+        self.run_it()
+        pair = sorted(x.name for x in (self.case / "merge").iterdir() if x.is_dir())[-1]
+        (self.case / "merge" / pair / "leftover_partial.grd").write_text("x")
+        (self.case / "merge/.merging").write_text(pair + "\n")       # as if killed during it
+        self.log.unlink()
+        out = self.run_it()
+        self.assertIn(f"merge of {pair} was interrupted", out)
+        self.assertFalse((self.case / "merge" / pair / "leftover_partial.grd").exists())
+        self.assertTrue((self.case / "merge" / pair / "unwrap_ll.grd").exists())
+        self.assertEqual(len(self.calls("merge_batch.csh")), 1)
+        self.assertFalse((self.case / "merge/.merging").exists())
+
+    def test_interrupted_topography_recomputed(self):
+        self.run_it("--subswaths", "1", "2")
+        one = next((self.case / "F1/intf_all").iterdir())
+        for f in one.iterdir():
+            f.unlink()
+        one.rmdir()
+        (self.case / "F1/topo/.topo_inprogress").write_text("x")
+        self.log.unlink()
+        out = self.run_it("--subswaths", "1", "2")
+        self.assertIn("F1: topography was interrupted last time", out)
+        self.assertFalse((self.case / "F1/topo/.topo_inprogress").exists())
+        self.assertTrue((self.case / "F1/topo/trans.dat").exists())
+
+    def test_leftover_frames_removed(self):
+        junk = self.case / "reframed/F9999_F9999/junk.SAFE"
+        junk.mkdir(parents=True)
+        self.run_it("--stop-after", "frame")
+        self.assertFalse(junk.exists())
 
     def test_bad_subswath_combination(self):
         self.run_it("--subswaths", "1", "3", code=1)

@@ -69,7 +69,8 @@ def main():
     os.makedirs("iono_A", exist_ok=True)
     for i, ((ref, rep), sub) in enumerate(zip(pairs, subs), 1):
         out = f"iono_A/{sub}"
-        if os.path.isfile(f"{out}/phase.grd") and os.path.isfile(f"{out}/corr.grd"):
+        if (os.path.isfile(f"{out}/phase.grd") and os.path.isfile(f"{out}/corr.grd")
+                and not os.path.exists(f"{out}/.inprogress")):
             print(f"[{i}/{len(pairs)}] {sub}: exists, skipped")
             progress("step 7.3 A on the B grid", f"pair {sub}: exists, skipped", i, len(pairs))
             continue
@@ -103,10 +104,12 @@ def main():
         if phase.shape != (len(y), len(x)):
             sys.exit(f"{sub}: coarsened shape {phase.shape} != B grid {(len(y), len(x))}")
         os.makedirs(out, exist_ok=True)
+        open(f"{out}/.inprogress", "w").write("writing\n")    # a kill mid-write leaves it
         for name, arr in (("phase", phase), ("corr", coh)):
             write_gmt_grd(f"{out}/{name}.grd", arr, x, y, node_offset=info["node_offset"],
                           title=f"A-band {name} on the B grid",
                           description="intf_A_on_B_grid: box average of filter's realfilt/imagfilt")
+        os.remove(f"{out}/.inprogress")
     print("\ndone: iono_A/<pair>/{phase,corr}.grd share the grid of iono_B/<pair>/")
 
 

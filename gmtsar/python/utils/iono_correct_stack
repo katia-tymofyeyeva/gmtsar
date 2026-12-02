@@ -390,7 +390,8 @@ def network_screens(a, pairs, subs, dates, gauge, ratio, pb, az_m, sin_inc, wl, 
         c = {"subs": np.array(subs), "block": a.block, "Ib": np.stack(Ibs), "sb": np.stack(sbs),
              "xc": xc, "yc": yc, "cell_x_m": geom["cell_x_m"], "cell_y_m": geom["cell_y_m"],
              "node_offset": geom["node_offset"]}
-        np.savez(cache, **c)
+        np.savez(cache + ".tmp.npz", **c)            # written whole, then renamed: a kill
+        os.replace(cache + ".tmp.npz", cache)        # mid-write never leaves a broken cache
     xc, yc = c["xc"], c["yc"]
     node_offset = int(c["node_offset"])
     block_x_m = float(c["cell_x_m"]) * a.block
@@ -441,7 +442,8 @@ def apply_corrections(a, pairs, subs, Sf, xc, yc, out_root, thr_geo):
     summary = []
     for k, ((i, j), sub) in enumerate(zip(pairs, subs), 1):
         src, out = f"intf/{sub}", f"{out_root}/{sub}"
-        if os.path.isfile(f"{out}/unwrap_ll.grd") and not a.force:
+        if (os.path.isfile(f"{out}/unwrap_ll.grd") and not a.force
+                and not os.path.exists(f"{out}/.inprogress")):
             print(f"[{k}/{P}] {sub}: exists, skipped")
             progress(STEP, f"correcting pair {sub}: exists, skipped", k, P)
             continue
@@ -456,6 +458,7 @@ def apply_corrections(a, pairs, subs, Sf, xc, yc, out_root, thr_geo):
         if np.isnan(corr).any():
             print(f"   {np.isnan(corr).mean() * 100:.1f} % of cells have no correction (NaN in the output)")
         os.makedirs(out, exist_ok=True)
+        open(f"{out}/.inprogress", "w").write("correcting\n")   # removed when the pair is complete
 
         def wr(name, arr):
             if os.path.lexists(f"{out}/{name}"):
@@ -501,6 +504,8 @@ def apply_corrections(a, pairs, subs, Sf, xc, yc, out_root, thr_geo):
                 os.chdir(cwd)
                 if miss:
                     print(f"   WARNING {sub}: geocode did not produce {miss}")
+        if os.path.exists(f"{out}/.inprogress"):
+            os.remove(f"{out}/.inprogress")
 
     if summary:
         print("\ncorrection applied (rad, A band):  pair  std  min  max")

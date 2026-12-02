@@ -94,9 +94,20 @@ def main():
              3: "A on the B grid (iono_A/)", 4: "per-pair estimates (iono_est/)",
              5: "screens + corrected pairs"}
 
+    # Stage markers: .iono_stage<N>_inprogress is written before stage N runs and removed
+    # after it succeeds.  A leftover marker means the stage was interrupted, so it runs again
+    # even if its files look complete (a killed write can leave a file that exists but is
+    # truncated).  Inside stages 2-5 every pair also has its own marker (see each script).
+    def marker(n):
+        return f".iono_stage{n}_inprogress"
+
     def todo(n, done):
         if n < a.from_step or n > a.stop_after:
             return False
+        if os.path.exists(marker(n)):
+            print(f"step {n}: interrupted last time (marker {marker(n)}), resuming")
+            progress("step 7 ionosphere", f"stage {n}/5 {names[n]}: resuming an interrupted run")
+            return True
         if done:
             print(f"step {n}: already complete, skipped")
             progress("step 7 ionosphere", f"stage {n}/5 {names[n]}: already complete, skipped")
@@ -104,28 +115,35 @@ def main():
         progress("step 7 ionosphere", f"stage {n}/5 {names[n]}: starting")
         return True
 
-    # 1
+    def run_stage(n, cmd):
+        open(marker(n), "w").write(" ".join(cmd) + "\n")
+        sh(cmd)                                    # exits on failure: the marker stays
+        os.remove(marker(n))
+
+    # 1 (align_batch_nsr_B re-aligns the whole B stack: it starts with `cleanup SLC_B`)
     done1 = all(os.path.isfile(f"SLC_B/{bstem(s)}.SLC") for s in dates)
     if todo(1, done1):
         with open("iono_B_data.in", "w") as f:
             f.write("\n".join(dates) + "\n")
-        sh(["align_batch_nsr_B", "iono_B_data.in"])
+        run_stage(1, ["align_batch_nsr_B", "iono_B_data.in"])
     # 2
-    done2 = all(os.path.isfile(f"iono_B/{s}/phase.grd") and os.path.isfile(f"iono_B/{s}/corr.grd") for s in subs)
+    pdone = lambda d, files: (all(os.path.isfile(f"{d}/{x}") for x in files)
+                              and not os.path.exists(f"{d}/.inprogress"))
+    done2 = all(pdone(f"iono_B/{s}", ("phase.grd", "corr.grd")) for s in subs)
     if todo(2, done2):
-        sh(["intf_batch_B", a.intf_in, a.config])
+        run_stage(2, ["intf_batch_B", a.intf_in, a.config])
     # 3
-    done3 = all(os.path.isfile(f"iono_A/{s}/phase.grd") for s in subs)
+    done3 = all(pdone(f"iono_A/{s}", ("phase.grd", "corr.grd")) for s in subs)
     if todo(3, done3):
-        sh(["intf_A_on_B_grid", a.intf_in, a.config])
+        run_stage(3, ["intf_A_on_B_grid", a.intf_in, a.config])
     # 4
-    done4 = all(os.path.isfile(f"iono_est/{s}/I.grd") for s in subs)
+    done4 = all(pdone(f"iono_est/{s}", ("I.grd", "sigma.grd", "psi.grd")) for s in subs)
     if todo(4, done4):
-        sh(["iono_pair_estimate", a.intf_in, a.config] + shlex.split(a.est_args))
+        run_stage(4, ["iono_pair_estimate", a.intf_in, a.config] + shlex.split(a.est_args))
     # 5 (always cheap to rerun: it caches the coarse estimates; --force-style reruns via --correct-args)
     if a.from_step <= 5 <= a.stop_after:
         progress("step 7 ionosphere", f"stage 5/5 {names[5]}: starting")
-        sh(["iono_correct_stack", a.intf_in, a.config] + shlex.split(a.correct_args))
+        run_stage(5, ["iono_correct_stack", a.intf_in, a.config] + shlex.split(a.correct_args))
     print("\niono_workflow: done")
 
 

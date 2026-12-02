@@ -157,7 +157,8 @@ def main():
     for i, (ref, rep) in enumerate(pairs, 1):
         sub = f"{pid(ref)}_{pid(rep)}"
         out = f"iono_est{'_' + a.tag if a.tag else ''}/{sub}"
-        if os.path.isfile(f"{out}/I.grd"):
+        if (all(os.path.isfile(f"{out}/{n}.grd") for n in ("I", "sigma", "psi"))
+                and not os.path.exists(f"{out}/.inprogress")):
             print(f"[{i}/{len(pairs)}] {sub}: exists, skipped")
             progress("step 7.4 per-pair estimates", f"pair {sub}: exists, skipped", i, len(pairs))
             continue
@@ -197,11 +198,13 @@ def main():
         res = dispersive_estimate(phi_a, phi_b, coh_a, coh_b, r, n_eff, coh_min=a.coh_min)
 
         os.makedirs(out, exist_ok=True)
+        open(f"{out}/.inprogress", "w").write("writing\n")    # a kill mid-write leaves it
         for name in ("I", "sigma", "psi"):
             write_gmt_grd(f"{out}/{name}.grd", res[name].astype(np.float32), x, y,
                           node_offset=info["node_offset"],
                           title=f"raw dispersive estimate {name}",
                           description="iono_pair_estimate; rad, NaN where invalid")
+        os.remove(f"{out}/.inprogress")
 
         v = res["valid"]
         I, s, psi = res["I"][v], res["sigma"][v], res["psi"][v]

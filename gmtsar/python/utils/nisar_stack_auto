@@ -11,7 +11,9 @@ Usage (from anywhere):
     --max-days       longest interferogram time span to use (days, inclusive)
     --max-bperp      largest perpendicular-baseline difference to use (m, inclusive)
 
-Stages (each is skipped if its outputs already exist, so a rerun resumes where it stopped):
+Stages (each is skipped if its outputs already exist, so a rerun resumes where it stopped;
+every step leaves an in-progress marker while it works on an item, so after a kill the
+interrupted item is detected and redone even if its files exist -- they may be truncated):
   setup     data.in (master first), config.NSR_A.txt from pop_config; on a new config these
             override pop_config's defaults: threshold_snaphu = 0.1, near_interp = 1 (fill
             low-coherence holes before unwrapping), intf_skip_existing = 1, iono_method = sbas,
@@ -390,7 +392,9 @@ def main():
         if not os.path.isfile(src):
             return False
         have = {s.strip() for s in open(src) if s.strip()}
+        # raw/.preproc_inprogress: step 1 was killed part-way (files may be truncated)
         return (set(want) <= have and os.path.isfile("raw/baseline_table.dat")
+                and not os.path.exists("raw/.preproc_inprogress")
                 and all(os.path.isfile(f"raw/{s}.SLC") and os.path.isfile(f"raw/{s[:-1]}B.SLC") for s in want))
     if preproc_done():
         log("already done: raw/stem_data.in and all A/B SLCs exist")
@@ -493,7 +497,8 @@ def main():
     subs = [f"{pair_id(case, r)}_{pair_id(case, p)}" for r, p in pairs]
 
     def intf_missing():
-        return [s for s in subs if not os.path.isfile(f"intf/{s}/{final}")]
+        return [s for s in subs if not os.path.isfile(f"intf/{s}/{final}")
+                or os.path.exists(f"intf/{s}/.inprogress")]
     if not intf_missing():
         log(f"already done: every pair has intf/<pair>/{final}")
         status("already done, skipped")
@@ -516,7 +521,8 @@ def main():
     else:
         banner("iono", f"batch_processing step 7 (iono_method = {method})")
         sh(f"{bp} raw/intf.in 7 {CONFIG}")
-        miss = [s for s in subs if not os.path.isfile(f"{iono_dir}/{s}/unwrap.grd")]
+        miss = [s for s in subs if not os.path.isfile(f"{iono_dir}/{s}/unwrap.grd")
+                or os.path.exists(f"{iono_dir}/{s}/.inprogress")]
         if miss:
             fail(f"{len(miss)} pair(s) have no {iono_dir}/<pair>/unwrap.grd after step 7: "
                  + ", ".join(miss[:8]) + (" ..." if len(miss) > 8 else ""))

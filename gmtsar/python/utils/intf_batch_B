@@ -58,11 +58,18 @@ def make_topo_B(master_a):
     os.makedirs("iono_B/topo_B", exist_ok=True)
     cwd = os.getcwd()
     os.chdir("iono_B/topo_B")
+    if os.path.exists(".topo_inprogress"):          # killed inside dem2topo_ra last time
+        for f in ("topo_ra.grd", "trans.dat"):
+            if os.path.exists(f):
+                os.remove(f)
     if not os.path.isfile("topo_ra.grd"):
         run(f"cp -p ../../SLC_B/{mb}.PRM master.PRM")
         run(f"ln -sf ../../raw/{mb}.LED .")
         run("ln -sf ../../topo/dem.grd .")
+        open(".topo_inprogress", "w").write("dem2topo_ra running\n")
         run("dem2topo_ra master.PRM dem.grd")
+        if os.path.isfile("topo_ra.grd"):
+            os.remove(".topo_inprogress")
     ok = os.path.isfile("topo_ra.grd")
     os.chdir(cwd)
     if not ok:
@@ -75,6 +82,7 @@ def one_pair(ref, rep, wl, dec_args, sub):
     os.makedirs(pair, exist_ok=True)
     cwd = os.getcwd()
     os.chdir(pair)
+    open(".inprogress", "w").write("intf_batch_B pair started\n")   # removed when complete
     for s in (b_ref, b_rep):
         run(f"ln -sf ../../raw/{s}.LED .")
         run(f"ln -sf ../../SLC_B/{s}.SLC .")
@@ -83,6 +91,8 @@ def one_pair(ref, rep, wl, dec_args, sub):
     run(f"intf {b_ref}.PRM {b_rep}.PRM -topo topo_ra.grd")
     run(f"filter {b_ref}.PRM {b_rep}.PRM {wl} 1 {dec_args['range_dec']} {dec_args['azimuth_dec']}")
     ok = all(os.path.isfile(f) for f in ("phase.grd", "phasefilt.grd", "corr.grd"))
+    if ok:
+        os.remove(".inprogress")
     os.chdir(cwd)
     return ok
 
@@ -139,7 +149,8 @@ def main():
     failed = []
     for i, (ref, rep) in enumerate(pairs, 1):
         sub = f"{pid(ref)}_{pid(rep)}"
-        if os.path.isfile(f"iono_B/{sub}/phasefilt.grd"):
+        if (os.path.isfile(f"iono_B/{sub}/phasefilt.grd")
+                and not os.path.exists(f"iono_B/{sub}/.inprogress")):
             print(f"[{i}/{len(pairs)}] {sub}: exists, skipped")
             progress("step 7.2 B interferograms", f"pair {sub}: exists, skipped", i, len(pairs))
             continue

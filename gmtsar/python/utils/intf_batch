@@ -131,7 +131,17 @@ def _topo_stage(master, SAT, topo_phase, shift_topo, reuse_topo=0):
     run(f"ln -sf ../raw/{master}.LED .")
     if not check_file_report("dem.grd"):
         sys.exit("no DEM file found: dem.grd")
+    # a run killed inside dem2topo_ra can leave a truncated trans.dat that its reuse check
+    # (reuse_topo = 1) would accept: a leftover marker forces a fresh computation
+    if os.path.exists(".topo_inprogress"):
+        print("TOPO: previous dem2topo_ra was interrupted -- removing its outputs")
+        for f in ("trans.dat", "topo_ra.grd"):
+            if os.path.exists(f):
+                os.remove(f)
+    open(".topo_inprogress", "w").write("dem2topo_ra running\n")
     run("dem2topo_ra master.PRM dem.grd")
+    if os.path.isfile("trans.dat") and os.path.isfile("topo_ra.grd"):
+        os.remove(".topo_inprogress")
     os.chdir("..")
     print("DEM2TOPOPHASE - END")
 
@@ -404,7 +414,10 @@ def _pair_finished(sub, threshold_snaphu):
     phase.  Used only when config intf_skip_existing = 1."""
     final = "unwrap_ll.grd" if threshold_snaphu != 0 else "phasefilt_ll.grd"
     path = os.path.join("intf", sub, final)
-    return os.path.isfile(path) and os.path.getsize(path) > 0
+    # .inprogress (written when the pair starts, removed when it finishes) left over means
+    # the run was killed inside this pair: its products may be truncated, so redo it
+    return (os.path.isfile(path) and os.path.getsize(path) > 0
+            and not os.path.exists(os.path.join("intf", sub, ".inprogress")))
 
 
 def _intf_one_pair(ref, rep, filter_wavelen, dec, topo_phase, shift_topo,
@@ -421,6 +434,7 @@ def _intf_one_pair(ref, rep, filter_wavelen, dec, topo_phase, shift_topo,
     os.chdir("intf")
     os.makedirs(sub, exist_ok=True)
     os.chdir(sub)
+    open(".inprogress", "w").write("intf_batch pair started\n")
     run(f"ln -sf ../../raw/{ref}.LED .")
     run(f"ln -sf ../../raw/{rep}.LED .")
     run(f"ln -sf ../../SLC/{ref}.SLC .")
@@ -499,6 +513,8 @@ def _intf_one_pair(ref, rep, filter_wavelen, dec, topo_phase, shift_topo,
     run(f"geocode {threshold_geocode}")
     print("GEOCODE - END")
 
+    if os.path.exists(".inprogress"):
+        os.remove(".inprogress")
     os.chdir("../..")
 
 
