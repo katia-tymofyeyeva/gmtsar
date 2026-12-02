@@ -35,6 +35,14 @@ Options:
   --set KEY=VALUE     set a config key (repeatable), e.g. --set iono_method=sbas
   --stop-after STAGE  stop after this stage
   --no-iono, --no-closure
+  --exclude DATE ...  leave these dates (YYYYMMDD, or granule names) out of everything from
+                      alignment on; remembered in <case>/excluded_dates.txt (edit it to undo)
+  --drop-failed       a date whose alignment fails is excluded automatically (and listed)
+                      instead of stopping the run
+
+Excluding dates never redoes finished work: preprocessing of the other dates is kept,
+alignment keeps every date already aligned (align_skip_existing), and the network is
+chosen from the remaining dates only.
 
 batch_processing's inner commands only warn on failure, so each stage is checked by its
 outputs, and the run stops with a message if they are missing.
@@ -249,6 +257,8 @@ def main():
     ap.add_argument("--stop-after", choices=STAGES)
     ap.add_argument("--no-iono", action="store_true")
     ap.add_argument("--no-closure", action="store_true")
+    ap.add_argument("--exclude", nargs="+", default=[], metavar="DATE")
+    ap.add_argument("--drop-failed", action="store_true")
     # a value starting with "-" (a western longitude: --region -118/-117/34/35) would be read
     # as another option; glue "--region VALUE" / "--set VALUE" into "--region=VALUE" first
     argv, k = [], 1
@@ -275,6 +285,18 @@ def main():
         sys.exit(f"no .h5 files in {raw}")
     if master not in granules:
         sys.exit(f"master {master!r} is not among the {len(granules)} .h5 files in {raw}")
+    gdate = lambda g: g[43:51]            # the date pre_proc_nsr puts in NSR_<date>A
+    excl_file = os.path.join(case, "excluded_dates.txt")
+    excluded = set()
+    if os.path.isfile(excl_file):
+        excluded |= {ln.split()[0] for ln in open(excl_file) if ln.strip() and not ln.startswith("#")}
+    for e in a.exclude:
+        m = re.search(r"(20\d{6})", os.path.basename(e))
+        if not m:
+            sys.exit(f"--exclude needs dates YYYYMMDD (or granule names), got {e!r}")
+        excluded.add(m.group(1))
+    if gdate(master) in excluded:
+        sys.exit(f"the master date {gdate(master)} is excluded ({excl_file} / --exclude)")
     sets = []
     for kv in a.set:
         if "=" not in kv:
@@ -287,9 +309,15 @@ def main():
         sys.exit(f"not on PATH: {', '.join(missing)} (install.py, or export PATH=$GMTSAR/bin:$PATH)")
 
     os.chdir(case)
+    if excluded:
+        with open(excl_file, "w") as f:
+            f.write("# dates left out by nisar_stack_auto (one YYYYMMDD per line; delete a line to bring it back)\n")
+            f.write("".join(d + "\n" for d in sorted(excluded)))
+    kept = [g for g in granules if gdate(g) not in excluded]
     LOG = open("nisar_stack_auto.log", "a")
     log(f"\nnisar_stack_auto started {dt.datetime.now():%Y-%m-%d %H:%M:%S}: case {case}, "
-        f"{len(granules)} granules, master {master}, max {a.max_days:g} days / {a.max_bperp:g} m")
+        f"{len(granules)} granules, master {master}, max {a.max_days:g} days / {a.max_bperp:g} m"
+        + (f"; excluded dates: {', '.join(sorted(excluded))}" if excluded else ""))
     def stop(s):
         if a.stop_after == s:
             log(f"\nstopped after stage {s} (--stop-after)")
@@ -301,8 +329,9 @@ def main():
     # ---- setup ----------------------------------------------------------------
     banner("setup", "data.in and config")
     with open("data.in", "w") as f:
-        f.write("\n".join([master] + [g for g in granules if g != master]) + "\n")
-    log(f"data.in: master {master} + {len(granules) - 1} repeat(s)")
+        f.write("\n".join([master] + [g for g in kept if g != master]) + "\n")
+    log(f"data.in: master {master} + {len(kept) - 1} repeat(s)"
+        + (f" ({len(granules) - len(kept)} excluded)" if len(kept) < len(granules) else ""))
     if not os.path.isfile(CONFIG):
         sh(f"pop_config NSR_A > {CONFIG}")
         for k, v, why in AUTO_DEFAULTS:
@@ -353,13 +382,16 @@ def main():
     # ---- preproc ----------------------------------------------------------------
     banner("preproc", "batch_processing step 1")
     stem_in = os.path.join("raw", "stem_data.in")
+    stem_all = os.path.join("raw", "stem_data_all.in")     # step 1's own list, before exclusions
+    want = [f"NSR_{gdate(g)}A" for g in [master] + [g for g in kept if g != master]]
 
     def preproc_done():
-        if not os.path.isfile(stem_in):
+        src = stem_all if os.path.isfile(stem_all) else stem_in
+        if not os.path.isfile(src):
             return False
-        stems = [s.strip() for s in open(stem_in) if s.strip()]
-        return (len(stems) == len(granules) and os.path.isfile("raw/baseline_table.dat")
-                and all(os.path.isfile(f"raw/{s}.SLC") and os.path.isfile(f"raw/{s[:-1]}B.SLC") for s in stems))
+        have = {s.strip() for s in open(src) if s.strip()}
+        return (set(want) <= have and os.path.isfile("raw/baseline_table.dat")
+                and all(os.path.isfile(f"raw/{s}.SLC") and os.path.isfile(f"raw/{s[:-1]}B.SLC") for s in want))
     if preproc_done():
         log("already done: raw/stem_data.in and all A/B SLCs exist")
         status("already done, skipped")
@@ -368,7 +400,14 @@ def main():
         if not preproc_done():
             fail("step 1 did not produce raw/stem_data.in, raw/baseline_table.dat and every "
                  "NSR_<date>A/B.SLC in raw/ (see the log above)")
-    stems = [s.strip() for s in open(stem_in) if s.strip()]
+    if not os.path.isfile(stem_all):
+        shutil.copy(stem_in, stem_all)
+    stems = list(want)                                     # master first, excluded dates removed
+
+    def write_stems():
+        with open(stem_in, "w") as f:
+            f.write("\n".join(stems) + "\n")
+    write_stems()
     master_stem = stems[0]
     cfg_set(CONFIG, "master_image", master_stem)
     log(f"config: master_image = {master_stem}")
@@ -385,7 +424,30 @@ def main():
         log("already done: SLC/ and SLC/offsets/ complete")
         status("already done, skipped")
     else:
+        # never redo finished dates; with --drop-failed, carry on past a failing date
+        os.environ["GMTSAR_ALIGN_SKIP_EXISTING"] = "1"
+        if a.drop_failed:
+            os.environ["GMTSAR_ALIGN_KEEP_GOING"] = "1"
+        if os.path.isfile("SLC/align_failed.txt"):
+            os.remove("SLC/align_failed.txt")
         sh(f"{bp} data.in 2 {CONFIG}")
+        failed = []
+        if os.path.isfile("SLC/align_failed.txt"):
+            failed = [ln.split(None, 1) for ln in open("SLC/align_failed.txt") if ln.strip()]
+        if failed and not a.drop_failed:
+            st, why = failed[0][0], (failed[0][1].strip() if len(failed[0]) > 1 else "")
+            fail(f"alignment of {st} failed: {why[:300]}\n  The dates aligned so far are kept. To leave "
+                 f"this date out and continue, rerun the same command with --exclude {st[4:12]} "
+                 "(or --drop-failed to skip every date that fails).")
+        if failed:
+            for st, *why in failed:
+                excluded.add(st[4:12])
+                log(f"  WARNING: {st} could not be aligned and is excluded: {(why or [''])[0].strip()[:200]}")
+            stems[:] = [x for x in stems if x not in {f[0] for f in failed}]
+            write_stems()
+            with open(excl_file, "w") as f:
+                f.write("# dates left out by nisar_stack_auto (one YYYYMMDD per line; delete a line to bring it back)\n")
+                f.write("".join(d + "\n" for d in sorted(excluded)))
         if not align_done():
             fail("step 2 did not produce every SLC/<stem>.SLC and SLC/offsets/<stem>_r.grd")
     if stop("align"):
@@ -394,7 +456,11 @@ def main():
     # ---- pairs ----------------------------------------------------------------
     banner("pairs", f"network: <= {a.max_days:g} days, <= {a.max_bperp:g} m")
     # select_pairs keeps pairs strictly below the thresholds; nudge them so the limits are inclusive
-    sh(f"select_pairs baseline_table.dat {a.max_days + 1e-3:g} {a.max_bperp + 1e-3:g}", cwd="raw")
+    # only the dates still in the stack (excluded / failed dates removed)
+    keep_st = set(stems)
+    with open("raw/baseline_table.dat") as fi, open("raw/baseline_table_used.dat", "w") as fo:
+        fo.writelines(ln for ln in fi if ln.split() and ln.split()[0] in keep_st)
+    sh(f"select_pairs baseline_table_used.dat {a.max_days + 1e-3:g} {a.max_bperp + 1e-3:g}", cwd="raw")
     if not os.path.isfile("raw/intf.in"):
         fail("select_pairs did not write raw/intf.in")
     pairs = read_pairs("raw/intf.in")

@@ -50,11 +50,23 @@ elif name == "batch_processing":
         for s in stems:
             touch(f"raw/{s}.SLC"); touch(f"raw/{s[:-1]}B.SLC")
     elif step == "2":
-        for k, s in enumerate(stems):
+        order = [l.strip() for l in open("raw/stem_data.in") if l.strip()]   # master first, as align_batch_nsr
+        bad = os.environ.get("STUB_ALIGNFAIL", "")
+        keep = os.environ.get("GMTSAR_ALIGN_KEEP_GOING") == "1"
+        open("stub_align_calls.txt", "a").write(" ".join(order) + " skip=" + os.environ.get("GMTSAR_ALIGN_SKIP_EXISTING", "0") + "\n")
+        failed = []
+        for k, s in enumerate(order):
+            if bad and s == f"NSR_{bad}A":
+                failed.append(f"{s} geom_align_lib: 10 of 10 cross-correlation points are inconsistent\n")
+                if not keep:
+                    break
+                continue
             touch(f"SLC/{s}.SLC")
-            open(f"SLC/{s}.PRM", "w").write(f"SC_clock_start = {2026001 + 12 * k}.25\n")
+            open(f"SLC/{s}.PRM", "w").write(f"SC_clock_start = {2026001 + 12 * dates.index(s[4:12])}.25\n")
             if k:
                 touch(f"SLC/offsets/{s}_r.grd")
+        os.makedirs("SLC", exist_ok=True)
+        open("SLC/align_failed.txt", "w").write("".join(failed))
     elif step in ("4", "7"):
         cfg = sys.argv[5]
         method = [l.split()[2] for l in open(cfg) if l.startswith("iono_method")] or ["network"]
@@ -84,9 +96,9 @@ class T(unittest.TestCase):
             (self.case / "raw" / f"{g}.h5").write_text("x")
         self.log = self.d / "calls.txt"
 
-    def run_it(self, *extra, fail="", code=0):
+    def run_it(self, *extra, fail="", code=0, env=None):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_LOG=str(self.log),
-                   STUB_DATES=" ".join(DATES), STUB_FAIL=fail)
+                   STUB_DATES=" ".join(DATES), STUB_FAIL=fail, **(env or {}))
         r = subprocess.run([sys.executable, str(SCRIPT), str(self.case / "raw"), GRAN[1] + ".h5",
                             "--max-days", "24", "--max-bperp", "100", "--region", "-118/-117/34/35", *extra],
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -99,7 +111,7 @@ class T(unittest.TestCase):
     def test_unused_dates_warn(self):
         out = self.run_it("--max-days", "12", "--max-bperp", "30")
         self.assertIn("2 date(s) in no pair", out)
-        self.assertIn("the master NSR_20260101A is in no pair", out)
+        self.assertIn("the master NSR_20260113A is in no pair", out)
 
     def test_connected_run(self):
         # raise the baseline limit so every date joins one network
@@ -113,7 +125,7 @@ class T(unittest.TestCase):
         sp = [l for l in c if l.startswith("select_pairs")][0].split()
         self.assertEqual((float(sp[2]), float(sp[3])), (24.001, 500.001))
         cfg = (self.case / "config.NSR_A.txt").read_text()
-        self.assertIn("master_image = NSR_20260101A", cfg)          # first line of stem_data.in
+        self.assertIn("master_image = NSR_20260113A", cfg)          # the master granule's date
         self.assertIn("threshold_snaphu = 0.1", cfg)
         self.assertIn("near_interp = 1", cfg)
         self.assertEqual(cfg.count("threshold_snaphu"), 1)              # replaced, not appended
@@ -166,6 +178,32 @@ class T(unittest.TestCase):
     def test_default_method_is_sbas(self):
         self.run_it("--max-bperp", "500", "--stop-after", "setup")
         self.assertIn("iono_method = sbas", (self.case / "config.NSR_A.txt").read_text())
+
+    def test_failed_alignment_stops_with_exclude_hint(self):
+        out = self.run_it("--max-bperp", "500", env={"STUB_ALIGNFAIL": "20260125"}, code=1)
+        self.assertIn("alignment of NSR_20260125A failed", out)
+        self.assertIn("--exclude 20260125", out)
+
+    def test_exclude_resumes_without_redoing(self):
+        self.run_it("--max-bperp", "500", env={"STUB_ALIGNFAIL": "20260125"}, code=1)
+        n1 = len([l for l in self.calls() if l.startswith("batch_processing") and l.split()[4] == "1"])
+        self.run_it("--max-bperp", "500", "--exclude", "20260125", "--stop-after", "pairs")
+        steps1 = [l for l in self.calls() if l.startswith("batch_processing") and l.split()[4] == "1"]
+        self.assertEqual(len(steps1), n1)                         # preprocessing not redone
+        last_align = (self.case / "stub_align_calls.txt").read_text().splitlines()[-1]
+        self.assertNotIn("NSR_20260125A", last_align)
+        self.assertIn("skip=1", last_align)                       # aligned dates are kept
+        self.assertEqual((self.case / "raw/stem_data.in").read_text().split()[0], "NSR_20260113A")
+        self.assertNotIn("20260125", (self.case / "raw/intf.in").read_text())
+        self.assertIn("20260125", (self.case / "excluded_dates.txt").read_text())
+        self.assertIn("NSR_20260125A", (self.case / "raw/stem_data_all.in").read_text())
+
+    def test_drop_failed_continues(self):
+        out = self.run_it("--max-bperp", "500", "--drop-failed", "--stop-after", "pairs",
+                          env={"STUB_ALIGNFAIL": "20260125"})
+        self.assertIn("NSR_20260125A could not be aligned and is excluded", out)
+        self.assertNotIn("20260125", (self.case / "raw/intf.in").read_text())
+        self.assertIn("20260125", (self.case / "excluded_dates.txt").read_text())
 
     def test_set_overrides_auto_defaults(self):
         self.run_it("--max-bperp", "500", "--stop-after", "setup", "--set", "threshold_snaphu=0.3",

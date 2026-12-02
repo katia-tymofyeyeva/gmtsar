@@ -27,6 +27,17 @@ align_tops) refined by a low-order fit to the xcorr offsets -- needs
 topo/dem.grd, stops with an error if missing. `align_method = xcorr` in the
 config (or env GMTSAR_NSR_ALIGN_METHOD=xcorr) restores xcorr-only alignment.
 See geom_align_lib.py / docs/PATHWAY_FORWARD.md.
+
+Resume / skip (added 2026-12-02, real report: date 11 of 24 failed after ~2.7 h and a
+rerun would have wiped SLC/ and re-aligned the first 10):
+  align_skip_existing = 1 (config, or env GMTSAR_ALIGN_SKIP_EXISTING=1): keep SLC/ and
+      skip repeats that are already aligned (SLC/.aligned_<stem> marker, or -- for runs
+      made before the marker existed -- a resampled SLC file, its offsets/ grids and a PRM
+      with the master's dimensions).  Default 0: `cleanup SLC` and align everything.
+  align_keep_going = 1 (config, or env GMTSAR_ALIGN_KEEP_GOING=1): a repeat that fails
+      is recorded in SLC/align_failed.txt ("<stem> <reason>"), its partial files are
+      removed, and the next repeat is aligned.  Default 0: stop at the first failure.
+SLC/align_failed.txt is rewritten on every run (empty = no failures).
 """
 import os
 import sys
@@ -35,6 +46,46 @@ from gmtsar_lib import run, grep_value, check_file_report, progress
 from geom_align_lib import fit_alignment_grids, nsr_resamp_command
 
 _CONFIG = None  # set in align_batch_nsr() from optional 2nd argv
+
+
+def _flag(key, env):
+    """1/0 setting from env (wins) or the config (`key = 1`)."""
+    v = os.environ.get(env)
+    if v is None and _CONFIG:
+        with open(_CONFIG) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3 and p[0] == key and not line.lstrip().startswith("#"):
+                    v = p[2]
+                    break
+    return str(v).strip() in ("1", "yes", "true", "True")
+
+
+def _dims(prm):
+    return (int(grep_value(prm, "num_rng_bins", 3)),
+            int(grep_value(prm, "num_patches", 3)) * int(grep_value(prm, "num_valid_az", 3)))
+
+
+def _already_aligned(master, aligned):
+    """True if SLC/<aligned> (cwd = SLC/) holds a finished alignment."""
+    if os.path.isfile(f".aligned_{aligned}"):
+        return True
+    try:
+        return (os.path.isfile(f"{aligned}.SLC") and not os.path.islink(f"{aligned}.SLC")
+                and os.path.isfile(f"offsets/{aligned}_r.grd")
+                and os.path.isfile(f"offsets/{aligned}_a.grd")
+                and os.path.isfile(f"{aligned}.LED")
+                and _dims(f"{aligned}.PRM") == _dims(f"{master}.PRM"))
+    except (OSError, ValueError, TypeError, IndexError):
+        return False
+
+
+def _remove_partial(aligned):
+    for f in (f"{aligned}.SLC", f"{aligned}.PRM", f"{aligned}.PRM0", f"{aligned}.LED",
+              f"{aligned}.SLCresamp", f"{aligned}.PRMresamp", f"offsets/{aligned}_r.grd",
+              f"offsets/{aligned}_a.grd", f".aligned_{aligned}"):
+        if os.path.lexists(f):
+            os.remove(f)
 
 
 def _stage_slc_inputs(name):
@@ -181,22 +232,49 @@ def align_batch_nsr():
                     f"(from raw/, on the same data.in used to derive {data_in})"
                 )
 
+    skip = _flag("align_skip_existing", "GMTSAR_ALIGN_SKIP_EXISTING")
+    keep = _flag("align_keep_going", "GMTSAR_ALIGN_KEEP_GOING")
     print("START ALIGN A STACK OF NISAR IMAGES\n")
     os.makedirs("SLC", exist_ok=True)
-    run("cleanup SLC")
+    if skip:
+        print("align_skip_existing = 1: keeping SLC/, already aligned dates are skipped")
+    else:
+        run("cleanup SLC")
     os.chdir("SLC")
 
     _stage_slc_inputs(master)
 
     n = len(repeats)
+    failed = []
     for i, aligned in enumerate(repeats, start=1):
+        if skip and _already_aligned(master, aligned):
+            progress("step 2 align", f"{aligned}: already aligned, skipped", i, n)
+            continue
         print(f"working on {aligned}  [ {i} / {n} ]")
         progress("step 2 align", f"aligning {aligned} to {master}", i, n)
-        _align_one(master, aligned)
-        _verify_aligned(master, aligned)
+        try:
+            _align_one(master, aligned)
+            _verify_aligned(master, aligned)
+        except (SystemExit, Exception) as e:          # geom_align_lib / _verify use sys.exit
+            if not keep:
+                with open("align_failed.txt", "w") as f:
+                    f.write(f"{aligned} {str(e).splitlines()[0] if str(e) else type(e).__name__}\n")
+                raise
+            reason = (str(e).splitlines()[0] if str(e) else type(e).__name__)[:300]
+            print(f"align_batch_nsr: {aligned} FAILED, continuing (align_keep_going = 1): {reason}")
+            progress("step 2 align", f"{aligned}: FAILED ({reason[:80]}), continuing", i, n)
+            _remove_partial(aligned)
+            failed.append((aligned, reason))
+            continue
+        open(f".aligned_{aligned}", "w").close()
 
+    with open("align_failed.txt", "w") as f:
+        f.write("".join(f"{a} {r}\n" for a, r in failed))
     run("rm -f *.PRM0 *resamp amp*.grd freq_xcorr.dat r.grd a.grd")
     os.chdir("..")
+    if failed:
+        print(f"\n{len(failed)} date(s) could not be aligned (SLC/align_failed.txt): "
+              + ", ".join(a for a, _ in failed))
     print("\nEND ALIGN A STACK OF NISAR IMAGES")
 
 
