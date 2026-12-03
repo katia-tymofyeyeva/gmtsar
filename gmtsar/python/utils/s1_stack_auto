@@ -777,8 +777,21 @@ def main():
         if a.jobs > 1 and todo:
             with open(f"{Fn}/todo.in", "w") as f:
                 f.write("".join(l + "\n" for l in todo))
-            progress(f"{Fn}: {len(todo)} interferograms, {a.jobs} in parallel")
-            sh(f"intf_tops_parallel.csh todo.in batch_tops.config {a.jobs}", cwd=Fn, check=False)
+            progress(f"{Fn}: {len(todo)} interferograms, {a.jobs} in parallel "
+                     f"(each pair's output: {Fn}/intf_<date1>_<date2>.log)")
+            # intf_tops_parallel.csh sends each pair's output to its own log, so only stray
+            # stderr lines reach this one; report how many pairs are finished, every minute
+            last = [0.0]
+
+            def on_line(line, Fn=Fn, todo=todo, n=n, target=target, last=last):
+                import time as _t
+                if _t.time() - last[0] < 60:
+                    return
+                last[0] = _t.time()
+                k = sum(os.path.isfile(f"{Fn}/intf_all/{ids[n][l]}/{target}") for l in todo)
+                progress(f"{Fn}: {k} of {len(todo)} interferograms finished, {a.jobs} in parallel")
+            sh(f"intf_tops_parallel.csh todo.in batch_tops.config {a.jobs}", cwd=Fn, check=False,
+               on_line=on_line)
         else:
             streak = 0
             for k, l in enumerate(todo, 1):
