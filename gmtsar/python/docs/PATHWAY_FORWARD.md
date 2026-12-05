@@ -1,5 +1,12 @@
 # Pathway forward — what's ported, what's not, and why
 
+## Fixed 2026-12-04: step 7.3 crash when the B grid is one cell wider than A's (D114)
+
+Real report (D114, after 5.2 h of step 7): `intf_A_on_B_grid` -> `box_columns`: "need 13472.000 input columns for 6736 cells, have 13470". A's filtered grid: 13470 cells x 12.5 m = 168.375 km; B's: 6736 x 25 m = 168.40 km, so the last B cell reaches past A's data (2.0000 A cells per B cell in this mode). `box_columns` (used by intf_A_on_B_grid and by iono_pair_estimate's unwrap_from_reference) required every coarse cell to be fully inside the fine grid.
+- Now: coarse cells reaching past the last fine column are NaN (no A data there); more than max(2, 1 %) such cells still raises (grids that genuinely don't match). Tests updated (+1, the D114 sizes).
+- The "WARNING: B and A grid steps differ" printed by intf_batch_B just before is expected in this mode (B 25 m vs A 12.5 m) and is handled by the A-to-B box averaging.
+- Rerun resumes: stage 3's marker makes iono_workflow redo stage 3; stages 1-2 are skipped.
+
 ## Built 2026-12-02: automatic resume after a kill (in-progress markers everywhere)
 
 User request after a `pkill` stopped two runs: every step must find where it stopped and pick up automatically. Several resume checks only tested that a file existed, so a file truncated by a kill could be taken as finished. Rule now: a marker is written when an item starts and removed when it completes; a leftover marker = interrupted item -> its outputs are not trusted (removed or overwritten) and it is redone.

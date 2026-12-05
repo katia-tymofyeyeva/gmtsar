@@ -31,8 +31,17 @@ class TestCoarsen(unittest.TestCase):
         self.assertTrue(np.allclose(c[0], [0.5, 2.5, 4.5]))    # pairs (0,1),(2,3),(4,5)
         c = ie.coarsen_range(np.arange(14, dtype=float).reshape(2, 7), 2, 3)   # extra column dropped
         self.assertEqual(c.shape, (2, 3))
-        with self.assertRaises(ValueError):
-            ie.coarsen_range(a, 2, 4)
+        c = ie.coarsen_range(a, 2, 4)            # one cell past the fine grid: NaN, not an error
+        self.assertTrue(np.allclose(c[0, :3], [0.5, 2.5, 4.5]) and np.isnan(c[:, 3]).all())
+        with self.assertRaises(ValueError):          # far too many missing cells: grids don't match
+            ie.coarsen_range(a, 2, 8)
+
+    def test_coarse_grid_one_cell_wider_d114(self):
+        # real case: B grid 6736 cells, A grid 13470 cells, 2 A cells per B cell
+        a = np.ones((3, 13470), dtype=np.float32)
+        c = ie.coarsen_range(a, 2.0, 6736)
+        self.assertEqual(c.shape, (3, 6736))
+        self.assertTrue(np.isfinite(c[:, :6735]).all() and np.isnan(c[:, 6735]).all())
 
     def test_phase_and_coherence(self):
         # fully coherent smooth field: coarsened phase = field at cell centres, coherence 1
@@ -156,8 +165,10 @@ class TestBoxColumns(unittest.TestCase):
         self.assertTrue(np.isnan(o[0, 2]) and np.isfinite(o[0, [0, 1, 3]]).all())
         o = ie.box_columns(a, 2.5, 4, strict=False)
         self.assertTrue(np.isfinite(o).all())
+        o = ie.box_columns(a, 2.5, 5, strict=True)           # 5th cell needs columns up to 12.5
+        self.assertTrue(np.isnan(o[0, 4]) and np.isnan(o[0, 2]))
         with self.assertRaises(ValueError):
-            ie.box_columns(a, 2.5, 5)
+            ie.box_columns(a, 2.5, 9)
 
 
 class TestRatio(unittest.TestCase):

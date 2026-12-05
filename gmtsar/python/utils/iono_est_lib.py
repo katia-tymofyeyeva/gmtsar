@@ -28,12 +28,24 @@ def box_columns(a, ratio, ncols, strict=False, chunk=512):
 
     strict=False: NaN counts as 0.  strict=True: an output cell is NaN if any
     input cell overlapping it (with nonzero weight) is NaN (for unwrapped phase:
-    never average across a masked gap).  Raises ValueError if ncols*ratio
-    exceeds the number of input columns."""
+    never average across a masked gap).
+
+    Output cells that reach past the last input column are NaN: the coarse grid
+    may extend a cell or two beyond the fine one at the far edge (real case
+    2026-12-05, D114: B grid 6736 x 25 m = 168.40 km, A grid 13470 x 12.5 m =
+    168.375 km, so the last B cell has no complete A data).  More than
+    max(2, 1 %) such cells means the grids do not match -> ValueError."""
     a = np.asarray(a, dtype=np.float32)
     ny, nx = a.shape
-    if ncols * ratio > nx + 1e-6:
-        raise ValueError(f"need {ncols * ratio:.3f} input columns for {ncols} cells, have {nx}")
+    nfit = int(np.floor((nx + 1e-6) / ratio))
+    if ncols > nfit:
+        short = ncols - nfit
+        if short > max(2, int(0.01 * ncols)) or nfit < 1:
+            raise ValueError(f"need {ncols * ratio:.3f} input columns for {ncols} cells, have {nx} "
+                             f"({short} cells short: the grids do not match)")
+        out = np.full((ny, ncols), np.nan, dtype=np.float32)
+        out[:, :nfit] = box_columns(a, ratio, nfit, strict=strict, chunk=chunk)
+        return out
     edges = np.arange(ncols + 1, dtype=np.float64) * ratio
     i0 = np.minimum(np.floor(edges).astype(np.int64), nx - 1)
     fr = edges - i0
