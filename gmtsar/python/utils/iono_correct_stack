@@ -32,7 +32,9 @@ What it does
 The uncorrected products stay untouched in intf/<pair>/ (and their geocoded
 versions from step 4).
 
---method sbas (or config `iono_method = sbas`): replaces 1-3 by: filter each
+Method: `iono_method` in the config (or --method); DEFAULT sbas since 2026-12-06 (with no
+key in the config, sbas is used).  Steps 1-3 above are the network method.
+--method sbas: replaces 1-3 by: filter each
 pair's raw estimate (the same filter: trend, outlier rejection, gap-aware
 Gaussian with sigma = --sigma-km, gap filling; its sigma then includes the
 fall-back-to-trend uncertainty in filled cells), then an SBAS-like time-series
@@ -63,7 +65,7 @@ STEP = "step 7.5 screens + correction"
 from iono_b_lib import slc_params, azimuth_pixel_m
 from iono_est_lib import wrap
 from iono_net_lib import (block_reduce, solve_network, filter_screen, interp_to_grid,
-                          check_connected, invert_rows)
+                          check_connected, invert_rows, npy_write_layer, npy_read_subsample)
 from gmt_grd_io import read_gmt_grd, write_gmt_grd
 
 LINK_INPUTS = ("corr.grd", "mask.grd", "display_amp.grd", "landmask_ra.grd")
@@ -90,8 +92,8 @@ def main():
     ap.add_argument("--block", type=int, default=None,
                     help="block size in B cells (default: config iono_block, else 16)")
     ap.add_argument("--method", choices=("network", "sbas"), default=None,
-                    help="network = coarse blocks, invert, filter each date (default); sbas = filter each "
-                         "pair, invert at full resolution (default: config iono_method, else network)")
+                    help="sbas = filter each pair, invert at full resolution (default); network = coarse blocks, "
+                         "invert, filter each date (default: config iono_method, else sbas)")
     ap.add_argument("--datum-stride", type=int, default=8,
                     help="sbas: subsample stride for estimating the pair datums (default 8)")
     ap.add_argument("--fast-sigma", action="store_true",
@@ -116,7 +118,7 @@ def main():
     if a.block is None:
         a.block = int(_cfg(a.config, "iono_block", "16"))
     if a.method is None:
-        a.method = _cfg(a.config, "iono_method", "network")
+        a.method = _cfg(a.config, "iono_method", "sbas")
     if a.method not in ("network", "sbas"):
         sys.exit(f"iono_method must be network or sbas, got {a.method!r}")
     if a.workers is None:
@@ -247,8 +249,9 @@ def sbas_screens(a, pairs, subs, dates, gauge, ratio, pb, az_m, sin_inc, scr_dir
         print(f"per-pair filter: sigma {a.sigma_km:g} km = {sx:.1f} x {sy:.1f} cells "
               f"(cell {cell_x_m:.0f} x {cell_y_m:.0f} m); {P} pairs of {ny} x {nx} cells "
               f"-> {gb:.1f} GB on disk in {scr_dir}/")
-        stI = np.lib.format.open_memmap(files["I"], mode="w+", dtype=np.float32, shape=(P, ny, nx))
-        stS = np.lib.format.open_memmap(files["sig"], mode="w+", dtype=np.float32, shape=(P, ny, nx))
+        for k_ in ("I", "sig"):                    # create the files (header + full size)
+            del_ = np.lib.format.open_memmap(files[k_], mode="w+", dtype=np.float32, shape=(P, ny, nx))
+            del del_
         for k, sub in enumerate(subs):
             f_i, f_s = f"iono_est/{sub}/I.grd", f"iono_est/{sub}/sigma.grd"
             if not (os.path.isfile(f_i) and os.path.isfile(f_s)):
@@ -259,16 +262,16 @@ def sbas_screens(a, pairs, subs, dates, gauge, ratio, pb, az_m, sin_inc, scr_dir
             sg = read_gmt_grd(f_s)[0]
             progress(STEP, f"sbas: filtering pair {sub}", k + 1, P)
             try:
-                stI[k], stS[k], inl = filter_screen(Ik, sg, sy, sx, posterior_sigma=True)
+                fI, fS, inl = filter_screen(Ik, sg, sy, sx, posterior_sigma=True)
             except ValueError as e:
                 sys.exit(f"pair {sub}: {e}")
+            npy_write_layer(files["I"], k, fI)         # plain sequential writes (see iono_net_lib)
+            npy_write_layer(files["sig"], k, fS)
+            del fI, fS
             n_ok = int(np.isfinite(Ik).sum())
             print(f"[{k + 1}/{P}] {sub}: {n_ok / Ik.size * 100:.1f} % of cells estimated, "
                   f"{(n_ok - int(inl.sum())) / max(n_ok, 1) * 100:.2f} % of those rejected as outliers")
             del Ik, sg, inl
-        stI.flush()
-        stS.flush()
-        del stI, stS
         meta = dict(key, ny=ny, nx=nx, x=[float(v) for v in x], y=[float(v) for v in y],
                     node_offset=int(info["node_offset"]), stacked=True, done=False)
         with open(meta_f, "w") as f:
@@ -277,17 +280,14 @@ def sbas_screens(a, pairs, subs, dates, gauge, ratio, pb, az_m, sin_inc, scr_dir
     xc = np.asarray(meta["x"]) * ratio            # A pixel units, like the network grid
     yc = np.asarray(meta["y"])
     node_offset = meta["node_offset"]
-    stI = np.load(files["I"], mmap_mode="r")
-    stS = np.load(files["sig"], mmap_mode="r")
-
     # ---- 2. pair datums from a subsample of the whole image
     st = max(1, a.datum_stride)
     t0 = time.time()
     progress(STEP, f"sbas: pair datums from a 1/{st} x 1/{st} subsample")
-    sub_net = solve_network(pairs, np.asarray(stI[:, ::st, ::st]), np.asarray(stS[:, ::st, ::st]),
+    sub_net = solve_network(pairs, npy_read_subsample(files["I"], st), npy_read_subsample(files["sig"], st),
                             D, gauge, require_connected=True)
     datum = sub_net["c"]
-    del stI, stS, sub_net
+    del sub_net
     print(f"pair datums from a 1/{st}x1/{st} subsample in {time.time() - t0:.0f} s")
 
     # ---- 3. full-resolution inversion, pixel by pixel, row chunks in parallel

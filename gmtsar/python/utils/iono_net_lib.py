@@ -481,6 +481,83 @@ def interp_to_grid(zc, xc, yc, xt, yt, chunk=512):
     return out
 
 
+# ------------------------------------------- explicit .npy block I/O (sbas) ---
+# The sbas stacks are (layers, ny, nx) float32 .npy files of ~13 GB.  Reading them
+# through np.memmap with strides (every 8th row/column for the pair datums, a few rows
+# of every layer per inversion task) turns into hundreds of thousands of scattered page
+# faults; real case 2026-12-06 (D114): the 1/8 subsample read had not finished after
+# 5 h on a fast local disk while the computation itself takes ~40 s.  These helpers do
+# the same with a few large sequential reads/writes instead.
+def npy_layout(path):
+    """(data offset in bytes, shape, dtype) of a C-ordered .npy file."""
+    with open(path, "rb") as f:
+        version = np.lib.format.read_magic(f)
+        if version == (1, 0):
+            shape, fortran, dtype = np.lib.format.read_array_header_1_0(f)
+        else:
+            shape, fortran, dtype = np.lib.format.read_array_header_2_0(f)
+        if fortran:
+            raise ValueError(f"{path}: Fortran-ordered arrays are not supported")
+        return f.tell(), tuple(shape), np.dtype(dtype)
+
+
+def npy_read_rows(path, r0, r1):
+    """Rows r0:r1 of every layer: array (layers, r1 - r0, nx); one read per layer."""
+    off, (nl, ny, nx), dt = npy_layout(path)
+    out = np.empty((nl, r1 - r0, nx), dtype=dt)
+    with open(path, "rb") as f:
+        for k in range(nl):
+            f.seek(off + ((k * ny) + r0) * nx * dt.itemsize)
+            f.readinto(memoryview(out[k]).cast("B"))
+    return out
+
+
+def npy_write_rows(path, block, r0):
+    """Write block (layers, rows, nx) into rows r0:r0+rows of every layer."""
+    off, (nl, ny, nx), dt = npy_layout(path)
+    block = np.ascontiguousarray(block, dtype=dt)
+    with open(path, "r+b") as f:
+        for k in range(nl):
+            f.seek(off + ((k * ny) + r0) * nx * dt.itemsize)
+            f.write(block[k].tobytes())
+
+
+def npy_write_layer(path, k, arr):
+    """Write one full layer (ny, nx)."""
+    off, (nl, ny, nx), dt = npy_layout(path)
+    with open(path, "r+b") as f:
+        f.seek(off + k * ny * nx * dt.itemsize)
+        f.write(np.ascontiguousarray(arr, dtype=dt).tobytes())
+
+
+def npy_read_layer(path, k):
+    off, (nl, ny, nx), dt = npy_layout(path)
+    out = np.empty((ny, nx), dtype=dt)
+    with open(path, "rb") as f:
+        f.seek(off + k * ny * nx * dt.itemsize)
+        f.readinto(memoryview(out).cast("B"))
+    return out
+
+
+def npy_read_subsample(path, step, block_rows=512):
+    """a[:, ::step, ::step], read layer by layer in large contiguous row blocks."""
+    off, (nl, ny, nx), dt = npy_layout(path)
+    rows = np.arange(0, ny, step)
+    out = np.empty((nl, rows.size, (nx + step - 1) // step), dtype=dt)
+    buf = np.empty((block_rows, nx), dtype=dt)
+    with open(path, "rb") as f:
+        for k in range(nl):
+            for b0 in range(0, ny, block_rows):
+                b1 = min(b0 + block_rows, ny)
+                f.seek(off + ((k * ny) + b0) * nx * dt.itemsize)
+                f.readinto(memoryview(buf[:b1 - b0]).cast("B"))
+                sel = rows[(rows >= b0) & (rows < b1)]
+                if sel.size:
+                    out[k, np.searchsorted(rows, sel[0]):np.searchsorted(rows, sel[0]) + sel.size] = \
+                        buf[sel - b0, ::step]
+    return out
+
+
 # ------------------------------------------------- row-chunk worker (sbas) ---
 def invert_rows(task):
     """Invert rows r0:r1 of disk-backed stacks with a fixed datum and write the
@@ -490,16 +567,10 @@ def invert_rows(task):
     (P, 3): n, sum of z^2, count |z| > 3 per pair."""
     r0, r1, pairs, n_dates, master, datum, paths = task[:7]
     exact = task[7] if len(task) > 7 else True
-    stI = np.load(paths["I"], mmap_mode="r")
-    stS = np.load(paths["sig"], mmap_mode="r")
-    res = solve_network(pairs, np.asarray(stI[:, r0:r1]), np.asarray(stS[:, r0:r1]), n_dates, master,
-                        datum=datum, require_connected=True, exact_sigma=exact)
-    S_raw = np.load(paths["S_raw"], mmap_mode="r+")
-    S_sig = np.load(paths["S_sig"], mmap_mode="r+")
-    S_raw[:, r0:r1] = res["S"]
-    S_sig[:, r0:r1] = res["sigma_S"]
-    S_raw.flush()
-    S_sig.flush()
+    res = solve_network(pairs, npy_read_rows(paths["I"], r0, r1), npy_read_rows(paths["sig"], r0, r1),
+                        n_dates, master, datum=datum, require_connected=True, exact_sigma=exact)
+    npy_write_rows(paths["S_raw"], res["S"], r0)
+    npy_write_rows(paths["S_sig"], res["sigma_S"], r0)
     acc = np.zeros((len(pairs), 3))
     for p, q in enumerate(res["qc"]):
         if q["n"]:

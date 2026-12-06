@@ -255,5 +255,28 @@ class TestFastPaths(unittest.TestCase):
         self.assertGreater(s1[:, 150].min(), 0.3)             # posterior ~ residual spread
         self.assertLess(np.median(s1[:, 20:80]), 0.2)         # small where there is data
 
+class TestNpyBlockIO(unittest.TestCase):
+    """Explicit .npy block I/O used by the sbas path instead of strided memmaps."""
+
+    def test_rows_layers_subsample_match_numpy(self):
+        import tempfile, os
+        d = tempfile.mkdtemp()
+        rng = np.random.default_rng(2)
+        a = rng.normal(size=(5, 37, 23)).astype(np.float32)
+        p = os.path.join(d, "a.npy")
+        np.save(p, a)
+        np.testing.assert_array_equal(nl.npy_read_rows(p, 4, 11), a[:, 4:11])
+        np.testing.assert_array_equal(nl.npy_read_layer(p, 3), a[3])
+        for st in (1, 3, 8):
+            np.testing.assert_array_equal(nl.npy_read_subsample(p, st, block_rows=10), a[:, ::st, ::st])
+        b = rng.normal(size=(5, 6, 23)).astype(np.float32)
+        nl.npy_write_rows(p, b, 20)
+        a[:, 20:26] = b
+        np.testing.assert_array_equal(np.load(p), a)
+        c = rng.normal(size=(37, 23)).astype(np.float32)
+        nl.npy_write_layer(p, 1, c)
+        a[1] = c
+        np.testing.assert_array_equal(np.load(p), a)
+
 if __name__ == "__main__":
     unittest.main()
