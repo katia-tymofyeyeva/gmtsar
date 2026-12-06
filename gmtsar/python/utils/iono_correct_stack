@@ -301,15 +301,32 @@ def sbas_screens(a, pairs, subs, dates, gauge, ratio, pb, az_m, sin_inc, scr_dir
              for r0 in range(0, ny, rows)]
     acc = np.zeros((P, 3))
     t0 = time.time()
-    print(f"full-resolution inversion: {ny} x {nx} cells, {len(tasks)} row chunks, {nw} worker(s)")
+    print(f"full-resolution inversion: {ny} x {nx} cells, {len(tasks)} row chunks, {nw} worker(s)",
+          flush=True)
     done_rows, last = 0, 0.0
     pool = None
     if nw == 1:
         results = map(invert_rows, tasks)
     else:
+        # Workers are started fresh ("spawn"), not forked.  Real report 2026-12-06 (D114):
+        # forked right after the parent's datum solve, the 4 workers sat at ~170 % CPU each
+        # for 8+ minutes without finishing a single 10-row chunk (seconds of work) -- the
+        # known hazard of forking a process whose multithreaded BLAS is mid-use (inherited
+        # locks / spinning threads).  Each worker also gets ONE BLAS thread: several workers
+        # with many threads each oversubscribe the CPUs (the container has a CPU quota).
         import multiprocessing as mp
-        ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
-        pool = ctx.Pool(nw)
+        ctx = mp.get_context("spawn")
+        keys = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+        saved = {k: os.environ.get(k) for k in keys}
+        os.environ.update({k: "1" for k in keys})          # inherited by the new workers only
+        try:
+            pool = ctx.Pool(nw)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
         results = pool.imap_unordered(invert_rows, tasks)
     try:
         for r0, r1, acc_k in results:

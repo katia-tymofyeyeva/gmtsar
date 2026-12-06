@@ -1,5 +1,18 @@
 # Pathway forward — what's ported, what's not, and why
 
+## Fixed 2026-12-06: sbas stage 7.5 on a real stack (D114) -- slow stack reads, stuck forked workers
+
+Real run (D114, 71 pairs, B grid 6736 x 6840): filtering the pairs into the 2 x 13 GB stack took ~4 h; then the pair-datum step had not finished after 5 h, and once it did, the 4 inversion workers sat at ~170 % CPU each without completing a single 10-row chunk.
+- Stack I/O: the stack .npy files were read through np.memmap with strides (every 8th row/column for the datums; 10 rows of each of 71 layers per inversion task) -> scattered page faults. New `iono_net_lib.npy_*` helpers (header offset via np.lib.format, then seek + readinto/write): datum subsample read layer by layer in 512-row blocks; inversion tasks read one contiguous segment per layer and write one per date; filtered pairs written as one layer each. Identical results (test against numpy slicing).
+- Workers: `multiprocessing` "spawn" instead of "fork", with OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1 in the workers. Forking right after the parent's multithreaded BLAS work is a known hang/spin hazard, matching the symptom; one BLAS thread per worker avoids oversubscribing the container's CPU quota.
+- Also seen on that machine: orphaned `multiprocessing.spawn` workers (PPID 1, an older env) using ~5 of 7 CPUs for 11 h; not from this pipeline. Killing workers of a live Pool only makes it start replacements -- kill the parent (or orphans directly).
+- Restart cost: the filtered stack is cached (stack_meta.json `stacked`), so a restart skips the filtering and redoes only datums + inversion.
+
+## Changed 2026-12-06: `iono_method` defaults to sbas everywhere
+
+User request (after D114's step 7 silently used the network method because its config had no `iono_method` key). With no key, every reader now means sbas: iono_correct_stack, batch_processing step 8 (`--corrected intf_iono_sbas`), nisar_stack_auto (expected output folder), pop_config's template (`iono_method = sbas`), and the NISAR Utilities compare_iono.py / stack_gunw.py (folder choice). An explicit `iono_method = network` still selects the network method. Tests updated (test_iono_correct_stack.py now sets network explicitly; step-8 tests: default -> intf_iono_sbas, + network case).
+Also: nisar_stack_auto / s1_stack_auto flush every log line (the >>> lines reached run.log late because stdout redirected to a file is block-buffered; the status file was always current).
+
 ## Fixed 2026-12-04: step 7.3 crash when the B grid is one cell wider than A's (D114)
 
 Real report (D114, after 5.2 h of step 7): `intf_A_on_B_grid` -> `box_columns`: "need 13472.000 input columns for 6736 cells, have 13470". A's filtered grid: 13470 cells x 12.5 m = 168.375 km; B's: 6736 x 25 m = 168.40 km, so the last B cell reaches past A's data (2.0000 A cells per B cell in this mode). `box_columns` (used by intf_A_on_B_grid and by iono_pair_estimate's unwrap_from_reference) required every coarse cell to be fully inside the fine grid.
