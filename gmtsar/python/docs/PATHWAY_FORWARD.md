@@ -1,5 +1,12 @@
 # Pathway forward — what's ported, what's not, and why
 
+## Changed 2026-12-07: quick geocoding of corrected pairs (stage 7.5)
+
+Real run (D114): ~16 min per corrected pair, 11-12 h for 71 pairs, because each pair ran GMTSAR's full `geocode` (every grid re-projected incl. unchanged corr/amplitude/masked phases, PostScript/PDF/KML products) after deleting raln/ralt, i.e. a fresh `gmt surface` of the whole trans.dat per pair.
+- `iono_correct_stack.lean_geocode()` (default; `--full-geocode` restores the old path; any exception -> full geocode for that pair): links raln.grd/ralt.grd from intf/<pair>/ (step 4 built them from the same trans.dat and corr.grd footprint) or builds them once; mask2 = (corr >= thr ? 1 : NaN) * mask and unwrap_mask = unwrap * mask2 as geocode; projects unwrap, unwrap_mask, phasefilt, ph_iono with the same proj_ra2ll_fast; los_ll = unwrap_mask_ll * wavelength * -79.58 (mm) as geocode; links corr_ll/display_amp_ll from intf/<pair>/; lon/lat spacing computed once and shared. Not produced any more for corrected pairs: phase_mask_ll, phasefilt_mask_ll, plots, KMLs.
+- Note for later: the corrected-pair folders never had the gauss_* filter file that proj_ra2ll_fast uses to pick the lon/lat spacing (default pix 60 m instead of filter_wavelength/4), so their *_ll grids differ slightly in spacing/extent from intf/'s (why check_closure needed common-grid resampling). Kept as is so all corrected pairs of a run stay consistent.
+- Test: test_iono_lean_geocode.py (3).
+
 ## Fixed 2026-12-06: sbas stage 7.5 on a real stack (D114) -- slow stack reads, stuck forked workers
 
 Real run (D114, 71 pairs, B grid 6736 x 6840): filtering the pairs into the 2 x 13 GB stack took ~4 h; then the pair-datum step had not finished after 5 h, and once it did, the 4 inversion workers sat at ~170 % CPU each without completing a single 10-row chunk.

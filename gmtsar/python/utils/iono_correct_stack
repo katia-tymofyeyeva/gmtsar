@@ -106,6 +106,9 @@ def main():
                          "else min(4, CPUs)); total memory stays about the same")
     ap.add_argument("--incidence-deg", type=float, default=40.0)
     ap.add_argument("--no-geocode", action="store_true")
+    ap.add_argument("--full-geocode", action="store_true",
+                    help="run GMTSAR's full `geocode` for every corrected pair (slow; the default "
+                         "geocodes only the grids the correction changes)")
     ap.add_argument("--screens-ll", action="store_true",
                     help="EXPERIMENTAL: also geocode each date's screen (full-grid upsample)")
     ap.add_argument("--preview", action="store_true")
@@ -452,11 +455,79 @@ def network_screens(a, pairs, subs, dates, gauge, ratio, pb, az_m, sin_inc, wl, 
     return Sf, xc, yc
 
 
+def lean_geocode(src, out, thr, shared):
+    """Geocode only what the correction changes, in out/ (a corrected pair folder).
+
+    GMTSAR's `geocode` re-projects every grid of a pair (correlation, amplitude, masked
+    phases, ...), makes PostScript/PDF plots and KMLs, and was told to rebuild the
+    radar->lon/lat lookup grids (raln/ralt, a `gmt surface` of the whole trans.dat) for
+    every pair.  Real case 2026-12-06 (D114): ~16 min per corrected pair.  Here:
+      * raln.grd/ralt.grd are linked from intf/<pair>/ (step 4's geocode built them from
+        the same trans.dat and the same corr.grd footprint, so they are identical);
+        built once in out/ only if missing there;
+      * mask2 = (corr >= thr ? 1 : NaN) * mask, unwrap_mask = unwrap * mask2, exactly as
+        geocode does (grids must match, else the caller falls back to full geocode);
+      * projected with the same proj_ra2ll_fast as geocode: unwrap, unwrap_mask,
+        phasefilt, ph_iono; los_ll = unwrap_mask_ll * wavelength * -79.58 (mm), as geocode;
+      * unchanged geocoded products (corr_ll, display_amp_ll) linked from intf/<pair>/.
+    The lon/lat grid spacing is computed once and shared across pairs (`shared`).
+    No gauss_* filter file is placed in out/, exactly as for the full geocode run here,
+    so the spacing matches the corrected pairs geocoded before this change."""
+    from proj_ra2ll_lib import proj_ra2ll_fast, _region_from_corr_extent, _ensure_raln_ralt
+    cwd = os.getcwd()
+    src_abs = os.path.abspath(src)
+    os.chdir(out)
+    try:
+        for f in ("raln.grd", "ralt.grd", "trans.dat"):
+            if os.path.lexists(f):
+                os.remove(f)
+        os.symlink(os.path.relpath(os.path.join(cwd, "topo", "trans.dat")), "trans.dat")
+        for f in ("raln.grd", "ralt.grd"):
+            if os.path.isfile(os.path.join(src_abs, f)):
+                os.symlink(os.path.relpath(os.path.join(src_abs, f)), f)
+        corr, cx, cy, _ = read_gmt_grd("corr.grd")
+        if not (os.path.isfile("raln.grd") and os.path.isfile("ralt.grd")):
+            for f in ("raln.grd", "ralt.grd"):
+                if os.path.lexists(f):
+                    os.remove(f)
+            _ensure_raln_ralt("trans.dat", _region_from_corr_extent(corr, cx, cy))
+        mask = read_gmt_grd("mask.grd")[0] if os.path.isfile("mask.grd") else np.ones_like(corr)
+        with np.errstate(invalid="ignore"):
+            m2 = np.where(corr >= float(thr), 1.0, np.nan) * mask
+        unw, ux, uy, uinfo = read_gmt_grd("unwrap.grd")
+        if unw.shape != m2.shape or not (np.allclose(ux, cx) and np.allclose(uy, cy)):
+            raise ValueError("unwrap.grd and corr.grd are on different grids")
+        write_gmt_grd("unwrap_mask.grd", (unw * m2).astype(np.float32), ux, uy,
+                      node_offset=uinfo["node_offset"], title="unwrapped, masked phase")
+        del unw, m2, corr, mask
+        cache = {k: shared[k] for k in ("fine_inc", "crude_inc") if k in shared}
+        for gi, go in (("unwrap.grd", "unwrap_ll.grd"), ("unwrap_mask.grd", "unwrap_mask_ll.grd"),
+                       ("phasefilt.grd", "phasefilt_ll.grd"), ("ph_iono.grd", "ph_iono_ll.grd")):
+            if os.path.lexists(go):
+                os.remove(go)
+            proj_ra2ll_fast("trans.dat", gi, go, cache=cache)
+            if not os.path.isfile(go):
+                raise RuntimeError(f"projection of {gi} produced no {go}")
+        shared.update({k: cache[k] for k in ("fine_inc", "crude_inc") if k in cache})
+        import glob as _g
+        wavel = float(grep_value(sorted(_g.glob("*.PRM"))[0], "wavelength", 3))
+        z, x, y, info = read_gmt_grd("unwrap_mask_ll.grd")
+        write_gmt_grd("los_ll.grd", (z.astype(np.float64) * wavel * -79.58).astype(np.float32), x, y,
+                      node_offset=info["node_offset"], title="LOS displacement",
+                      description="mm, equals negative range")
+        for f in ("corr_ll.grd", "display_amp_ll.grd"):
+            if os.path.isfile(os.path.join(src_abs, f)) and not os.path.lexists(f):
+                os.symlink(os.path.relpath(os.path.join(src_abs, f)), f)
+    finally:
+        os.chdir(cwd)
+
+
 def apply_corrections(a, pairs, subs, Sf, xc, yc, out_root, thr_geo):
     """Step 5 (unchanged): correction = S(ref) - S(rep) on A's grid, subtracted."""
     P = len(pairs)
     # ------------------------------------------------- 5. apply to pairs ---
     summary = []
+    geo_shared = {}                                  # lon/lat spacing, shared across pairs
     for k, ((i, j), sub) in enumerate(zip(pairs, subs), 1):
         src, out = f"intf/{sub}", f"{out_root}/{sub}"
         if (os.path.isfile(f"{out}/unwrap_ll.grd") and not a.force
@@ -510,12 +581,20 @@ def apply_corrections(a, pairs, subs, Sf, xc, yc, out_root, thr_geo):
             if float(thr_geo) == 0:
                 print("   threshold_geocode is 0 in the config: skipping geocode")
             else:
+                progress(STEP, f"geocoding corrected pair {sub}", k, P)
+                lean_ok = False
+                if not a.full_geocode:
+                    try:
+                        lean_geocode(src, out, thr_geo, geo_shared)
+                        lean_ok = True
+                    except Exception as e:                # anything unexpected: full geocode
+                        print(f"   {sub}: quick geocoding not possible ({e}); running full geocode")
                 cwd = os.getcwd()
                 os.chdir(out)
-                run("rm -f raln.grd ralt.grd trans.dat")
-                run("ln -sf ../../topo/trans.dat .")
-                progress(STEP, f"geocoding corrected pair {sub}", k, P)
-                run(f"geocode {thr_geo}")
+                if not lean_ok:
+                    run("rm -f raln.grd ralt.grd trans.dat")
+                    run("ln -sf ../../topo/trans.dat .")
+                    run(f"geocode {thr_geo}")
                 miss = [f for f in ("unwrap_ll.grd", "phasefilt_ll.grd", "ph_iono_ll.grd", "los_ll.grd")
                         if not os.path.isfile(f)]
                 os.chdir(cwd)
